@@ -148,13 +148,15 @@ class MangaOCRRecognizer:
     @staticmethod
     def _clean_text(text: str) -> str:
         """
-        Cleans recognized text while preserving intended CJK characters and punctuation.
+        Cleans recognized text while preserving intended CJK characters and punctuation,
+        and collapses ViT/seq2seq decoder runaway repetitions.
         """
         if not text:
             return ""
+        from app.core.models import collapse_ocr_repetitions
         # Remove unwanted leading/trailing whitespace
         s = text.strip()
         # Clean double spaces often injected in OCR tokenization
         while "  " in s:
             s = s.replace("  ", " ")
-        return s
+        return collapse_ocr_repetitions(s)

@@ -5,9 +5,32 @@ Core data models, enumerations, and serialization schemas for Automatic Manga Tr
 from __future__ import annotations
 import uuid
 import math
+import re
 from dataclasses import dataclass, field, asdict
 from enum import Enum
 from typing import List, Optional, Tuple, Dict, Any
+
+_RE_OCR_RUNAWAY_DOTS = re.compile(r"[．.。・]{5,}")
+_RE_OCR_RUNAWAY_ELLIPSIS = re.compile(r"…{3,}")
+_RE_OCR_RUNAWAY_CHAR = re.compile(r"([^\d\s])\1{5,}")
+_RE_OCR_RUNAWAY_DIGITS = re.compile(r"(\d)\1{11,}")
+_RE_OCR_RUNAWAY_PHRASE = re.compile(r"([^\d\s]{2,4}?)\1{4,}")
+
+
+def collapse_ocr_repetitions(text: str) -> str:
+    """
+    Collapses decoder-runaway character/phrase loops produced by seq2seq OCR engines
+    (e.g. Manga-OCR emitting 300x 'あ', 'ー', '．', or 'えへ' loops) while preserving
+    legitimate expressive manga elongations (up to 5x) and numeric figures.
+    """
+    if not text:
+        return ""
+    s = _RE_OCR_RUNAWAY_DOTS.sub("……", text)
+    s = _RE_OCR_RUNAWAY_ELLIPSIS.sub("……", s)
+    s = _RE_OCR_RUNAWAY_CHAR.sub(r"\1\1\1", s)
+    s = _RE_OCR_RUNAWAY_DIGITS.sub(r"\1\1\1", s)
+    s = _RE_OCR_RUNAWAY_PHRASE.sub(r"\1\1", s)
+    return s
 
 
 class BlockType(str, Enum):

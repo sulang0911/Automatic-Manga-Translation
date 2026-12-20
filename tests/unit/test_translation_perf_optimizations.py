@@ -433,3 +433,30 @@ def test_batch_worker_windows_multiple_pages_into_single_llm_call(
             assert by_id[f"p{idx}_b"] == f"译文_p{idx}_b"
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def test_translation_prompts_and_max_tokens_collapse_runaway_ocr_repetitions():
+    from app.core.translation.base import build_sakura_messages, estimate_compact_max_tokens
+
+    runaway_blocks = [
+        TranslationBlock(id="1", original_text="いや" + "あ" * 300),
+        TranslationBlock(id="2", original_text="あ" + "ー" * 300),
+        TranslationBlock(id="3", original_text="．" * 200),
+        TranslationBlock(id="4", original_text="えへ" * 120),
+    ]
+
+    user_msg = PromptTemplates.build_text_user_message(
+        runaway_blocks, source_lang="japan", target_lang="简体中文", compact_keys=True
+    )
+    assert "[1] いやあああ" in user_msg
+    assert "[2] あーーー" in user_msg
+    assert "[3] ……" in user_msg
+    assert "[4] えへえへ" in user_msg
+    assert "あ" * 10 not in user_msg
+
+    sakura_msgs = build_sakura_messages(runaway_blocks)
+    assert "いやあああ\nあーーー\n……\nえへえへ" in sakura_msgs[1]["content"]
+
+    # Collapsed token budget must stay tight (not blown up to 4096 by 1000+ repeated chars)
+    max_tok = estimate_compact_max_tokens(runaway_blocks, model="sakura-14b-qwen3")
+    assert max_tok is not None and max_tok < 400

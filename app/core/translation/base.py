@@ -5,7 +5,7 @@ Abstract base class, exceptions, and data contracts for LLM translation provider
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import List, Dict, Any, Optional, Callable
-from app.core.models import TranslationBlock, BlockType
+from app.core.models import TranslationBlock, collapse_ocr_repetitions, BlockType
 
 
 @dataclass
@@ -122,7 +122,7 @@ def build_sakura_messages(
 ) -> List[Dict[str, str]]:
     """Builds official SakuraLLM line-by-line prompt (with optional GPT glossary)."""
     import re
-    lines = [re.sub(r'\s+', ' ', (b.original_text or "").strip()) for b in blocks]
+    lines = [re.sub(r'\s+', ' ', collapse_ocr_repetitions((b.original_text or "").strip())) for b in blocks]
     src_body = "\n".join(lines)
     if context and context.glossary:
         dict_lines = [f"{k}->{v}" for k, v in context.glossary.items() if k and v]
@@ -224,7 +224,7 @@ def estimate_compact_max_tokens(blocks: List[TranslationBlock], model: str = "")
         return None
     if not blocks:
         return 256
-    src_chars = sum(len((b.original_text or "").strip()) for b in blocks)
+    src_chars = sum(len(collapse_ocr_repetitions((b.original_text or "").strip())) for b in blocks)
     est = int(len(blocks) * 24 + src_chars * 3.5 + 128)
     return max(256, min(4096, est))
 

@@ -207,8 +207,9 @@ class TranslationEngine:
             or any((not rid) or len(rid) > 4 for rid in raw_ids)
         )
         keys = [str(idx + 1) if use_compact_seq else raw_ids[idx] for idx in range(len(active_blocks))]
+        from app.core.models import collapse_ocr_repetitions
         lines = [
-            f"[{k}] {normalize_domain_slang(b.get('original_text', '')).replace(chr(13), '').replace(chr(10), chr(10) + '    ')}"
+            f"[{k}] {collapse_ocr_repetitions(normalize_domain_slang(b.get('original_text', ''))).replace(chr(13), '').replace(chr(10), chr(10) + '    ')}"
             for k, b in zip(keys, active_blocks)
         ]
         first_key = keys[0] if keys else "1"

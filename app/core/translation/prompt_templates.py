@@ -4,7 +4,7 @@ Manga localization system prompts preserving dialogue continuity, honorifics, to
 """
 import json
 from typing import List, Optional
-from app.core.models import TranslationBlock
+from app.core.models import TranslationBlock, collapse_ocr_repetitions
 from app.core.translation.base import TranslationContext
 
 
@@ -211,7 +211,7 @@ class PromptTemplates:
         lines: List[str] = []
         for idx, b in enumerate(blocks):
             k = _key_for(idx, b)
-            txt = (b.original_text or "").replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\n    ")
+            txt = collapse_ocr_repetitions(b.original_text or "").replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\n    ")
             lines.append(f"[{k}] {txt}")
         body_text = "\n".join(lines)
 

@@ -27,6 +27,15 @@ class TestMangaOCRRecognizer:
     def test_clean_text(self):
         assert MangaOCRRecognizer._clean_text("  こんにちは   世界  ") == "こんにちは 世界"
         assert MangaOCRRecognizer._clean_text("") == ""
+        # Collapses seq2seq runaway repetitions while preserving expressive manga text & numbers
+        assert MangaOCRRecognizer._clean_text("いや" + "あ" * 300) == "いやあああ"
+        assert MangaOCRRecognizer._clean_text("あ" + "ー" * 300) == "あーーー"
+        assert MangaOCRRecognizer._clean_text("．" * 200) == "……"
+        assert MangaOCRRecognizer._clean_text("えへ" * 100) == "えへえへ"
+        assert MangaOCRRecognizer._clean_text("はぁっ" * 30) == "はぁっはぁっ"
+        assert MangaOCRRecognizer._clean_text("いやあああ") == "いやあああ"
+        assert MangaOCRRecognizer._clean_text("ドキドキ") == "ドキドキ"
+        assert MangaOCRRecognizer._clean_text("賞金1000000円！") == "賞金1000000円！"
 
     def test_rotation_correction_on_slanted_crop(self):
         recognizer = MangaOCRRecognizer(force_cpu=True)
