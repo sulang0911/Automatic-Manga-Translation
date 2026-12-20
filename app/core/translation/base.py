@@ -15,6 +15,77 @@ class TranslationContext:
     character_notes: Dict[str, str] = field(default_factory=dict)
     previous_summary: str = ""
     reading_direction: str = "rtl"  # "rtl" for manga, "ltr" for webtoons
+    page_boundaries: Optional[List[int]] = None  # Block counts per page when batching multiple pages
+
+
+_REASONING_MODEL_MARKERS = ("reasoner", "deepseek-r1", "-r1", ":r1", "thinking", "qwq", "o1-", "o3-", "o4-")
+
+
+def estimate_compact_max_tokens(blocks: List[TranslationBlock], model: str = "") -> Optional[int]:
+    """
+    Computes a generous upper bound for compact JSON translation output to prevent
+    runaway repetition loops without ever truncating legitimate translations.
+    Returns None for reasoning/CoT models whose hidden thoughts consume max_tokens.
+    """
+    m = (model or "").strip().lower()
+    if any(tok in m for tok in _REASONING_MODEL_MARKERS) or m in ("o1", "o3", "o4"):
+        return None
+    if not blocks:
+        return 256
+    src_chars = sum(len((b.original_text or "").strip()) for b in blocks)
+    est = int(len(blocks) * 24 + src_chars * 3.5 + 128)
+    return max(256, min(4096, est))
+
+
+def is_local_ollama_endpoint(endpoint: str) -> bool:
+    ep = (endpoint or "").strip().lower()
+    return ("127.0.0.1:11434" in ep) or ("localhost:11434" in ep)
+
+
+def build_local_ollama_chat_request(
+    endpoint: str,
+    model: str,
+    messages: List[Dict[str, Any]],
+    temperature: float,
+    max_tokens: Optional[int],
+    extra_params: Optional[Dict[str, Any]] = None,
+) -> tuple[str, Dict[str, Any]]:
+    """
+    Builds a native Ollama `/api/chat` payload with bounded `num_ctx` (default 4096,
+    auto-scaling up to 8192 for large prompts). Saves ~1.9GB KV VRAM on models with
+    65536 default context and improves decode throughput without changing model weights.
+    """
+    import re
+    base = re.sub(r'/v\d+(?:/chat/completions)?$', '', (endpoint or "").strip().rstrip('/'))
+    url = f"{base}/api/chat"
+    # Keep num_ctx stable (4096) across requests so Ollama never reloads the model or
+    # flushes its prefix KV cache between batches; only bump to 8192 for huge prompts (>6000 chars).
+    prompt_chars = sum(len(str(m.get("content", ""))) for m in messages)
+    default_ctx = 4096 if prompt_chars <= 6000 else 8192
+    num_ctx = int((extra_params or {}).get("num_ctx", default_ctx))
+    options: Dict[str, Any] = {
+        "temperature": temperature,
+        "num_ctx": num_ctx,
+    }
+    if max_tokens is not None:
+        options["num_predict"] = max_tokens
+    body = {
+        "model": model,
+        "messages": messages,
+        "stream": False,
+        "options": options,
+    }
+    return url, body
+
+
+def extract_chat_response_text(data: Dict[str, Any]) -> str:
+    """Extracts assistant text from either OpenAI `/v1/chat/completions` or Ollama `/api/chat`."""
+    if isinstance(data, dict):
+        if "choices" in data and data["choices"]:
+            return str(data["choices"][0]["message"]["content"])
+        if "message" in data and isinstance(data["message"], dict):
+            return str(data["message"].get("content", ""))
+    raise ValueError(f"无法解析模型响应内容: {str(data)[:200]}")
 
 
 @dataclass
@@ -152,9 +223,10 @@ class BaseTranslationProvider(ABC):
         src_desc = "自动识别源语言（如日/韩/英/繁中等）" if norm == "auto" else f"源语言：{source_lang}"
         parts.append(
             f"【翻译任务参数】{src_desc}；目标语言：{target_lang}；气泡按{order_desc}排列。\n"
-            '请严格仅输出纯 JSON 数组，不要包含额外说明文字，每个元素对应一个输入气泡且包含：'
-            '"id"（保持原 ID 不变）、"original_text"（原文）、"translated_text"（译文）、'
-            '"type"（普通对白/旁白为 "bubble"，气泡外拟声词为 "onomatopoeia"）。'
+            '请严格仅输出一个紧凑纯 JSON 对象（不要包含额外说明、Markdown 或复述原文），'
+            '键为输入编号字符串，值为对应译文，例如：{"1":"译文1","2":"译文2"}。\n'
+            '仅当某条属于纯画面手绘拟声词（非对白、独白或旁白）时，在译文开头加 [SFX] 标记'
+            '（如 {"3":"[SFX]咚！"}）；普通对白与旁白不要加任何前缀。'
         )
         if context:
             if context.glossary:

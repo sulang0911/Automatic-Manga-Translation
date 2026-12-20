@@ -306,6 +306,9 @@ class TypographyEngine:
         "smiley sans": "SmileySans-Oblique.ttf",
         "幼圆": "SIMYOU.TTF",
         "youyuan": "SIMYOU.TTF",
+        "华康方圆体w7": "华康方圆体W7.TTC",
+        "华康方圆体": "华康方圆体W7.TTC",
+        "方圆体": "华康方圆体W7.TTC",
         "comic sans ms": "comic.ttf",
         "comic sans": "comic.ttf",
         "segoe print": "segoepr.ttf",
@@ -319,12 +322,13 @@ class TypographyEngine:
 
     _GLOBAL_FONT_CACHE: Dict[Tuple[Any, ...], Any] = {}
     _GLOBAL_FONT_PATH_CACHE: Dict[str, Optional[str]] = {}
+    _GLOBAL_FONT_CMAP_CACHE: Dict[str, Optional[set]] = {}
     _FONT_CACHE_LOCK = threading.Lock()
     _LAST_QR_SIG: Optional[Tuple[Any, ...]] = None
     _LAST_QR_REGIONS: List[Any] = []
     _QR_CACHE_LOCK = threading.Lock()
 
-    def __init__(self, default_font_family: str = "霞鹜文楷"):
+    def __init__(self, default_font_family: str = "华康方圆体W7"):
         self.default_font_family = default_font_family
         self.auto_fit_engine = AutoFitEngine()
         self.line_breaker = LineBreaker()
@@ -371,6 +375,37 @@ class TypographyEngine:
         with TypographyEngine._FONT_CACHE_LOCK:
             TypographyEngine._GLOBAL_FONT_PATH_CACHE[cache_key] = resolved
         return resolved
+
+    def _font_has_char(self, font_family: str, ch: str) -> bool:
+        """Checks whether the resolved primary font contains a glyph for `ch` (cached per font file)."""
+        if not ch or ch.isspace():
+            return True
+        font_path = self.resolve_font_path(font_family)
+        if not font_path:
+            return True
+        with TypographyEngine._FONT_CACHE_LOCK:
+            cmap = TypographyEngine._GLOBAL_FONT_CMAP_CACHE.get(font_path, False)
+        if cmap is False:
+            loaded_cmap: Optional[set] = None
+            try:
+                from fontTools.ttLib import TTCollection, TTFont
+                if font_path.lower().endswith(".ttc"):
+                    tt = TTCollection(font_path).fonts[0]
+                else:
+                    tt = TTFont(font_path, lazy=True)
+                raw_cmap = tt.getBestCmap()
+                if raw_cmap:
+                    loaded_cmap = set(raw_cmap.keys())
+                if hasattr(tt, "close"):
+                    tt.close()
+            except Exception:
+                loaded_cmap = None
+            with TypographyEngine._FONT_CACHE_LOCK:
+                TypographyEngine._GLOBAL_FONT_CMAP_CACHE[font_path] = loaded_cmap
+            cmap = loaded_cmap
+        if cmap is None:
+            return True
+        return ord(ch) in cmap
 
     def get_font(self, font_family: str, size: float) -> ImageFont.FreeTypeFont:
         int_size = max(6, int(round(size)))
@@ -877,7 +912,14 @@ class TypographyEngine:
             body_items = [it for it in prepared_items if it["is_body_tier"]]
             if len(body_items) >= 2:
                 body_sizes = [it["font_size"] for it in body_items]
-                med_body = float(np.median(body_sizes))
+                # Exclude narrow/short single-line labels that are physically box-height clamped
+                # from dragging down roomy multi-line speech bubbles on the same page.
+                min_roomy_span = max(42.0, page_target_fs * 1.35)
+                roomy_sizes = [
+                    it["font_size"] for it in body_items
+                    if (it["box_w_eff"] if it["is_vertical"] else it["box_h_eff"]) >= min_roomy_span
+                ]
+                med_body = float(np.median(roomy_sizes if len(roomy_sizes) >= 2 else body_sizes))
                 body_cap = med_body * 1.08
                 if max(body_sizes) > body_cap + 0.5:
                     re_cap = max(eff_min, body_cap)
@@ -1057,12 +1099,13 @@ class TypographyEngine:
                     for glyph in col.glyphs:
                         gx = glyph.x + glyph.offset_x - font_size * 0.45
                         gy = glyph.y + glyph.offset_y - font_size * 0.50
+                        glyph_font = font if self._font_has_char(font_family, glyph.char) else self.get_font("霞鹜文楷", font_size)
                         StrokeRenderer.render_text_pil(
                             target_image=draw_target,
                             text=glyph.char,
                             x=gx,
                             y=gy,
-                            font=font,
+                            font=glyph_font,
                             fill_rgba=c_fill_rgba,
                             stroke=c_stroke,
                             shadow=shadow,
@@ -1123,17 +1166,45 @@ class TypographyEngine:
                     l_fill_rgba = (lr, lg, lb, fill_alpha)
                     l_stroke = stroke if (lr, lg, lb) == (r, g, b) else _make_stroke((lr, lg, lb))
 
-                    StrokeRenderer.render_text_pil(
-                        target_image=draw_target,
-                        text=line,
-                        x=line_x,
-                        y=line_y,
-                        font=font,
-                        fill_rgba=l_fill_rgba,
-                        stroke=l_stroke,
-                        shadow=shadow,
-                        is_bold=is_bold
-                    )
+                    if any(not self._font_has_char(font_family, ch) for ch in line):
+                        fb_font = self.get_font("霞鹜文楷", font_size)
+                        runs: List[Tuple[str, Any]] = []
+                        for ch in line:
+                            ch_font = font if self._font_has_char(font_family, ch) else fb_font
+                            if runs and runs[-1][1] is ch_font:
+                                runs[-1] = (runs[-1][0] + ch, ch_font)
+                            else:
+                                runs.append((ch, ch_font))
+                        cur_x = line_x
+                        for seg, seg_font in runs:
+                            StrokeRenderer.render_text_pil(
+                                target_image=draw_target,
+                                text=seg,
+                                x=cur_x,
+                                y=line_y,
+                                font=seg_font,
+                                fill_rgba=l_fill_rgba,
+                                stroke=l_stroke,
+                                shadow=shadow,
+                                is_bold=is_bold
+                            )
+                            try:
+                                seg_bb = seg_font.getbbox(seg)
+                                cur_x += float(seg_bb[2] - seg_bb[0])
+                            except Exception:
+                                cur_x += len(seg) * font_size * 0.9
+                    else:
+                        StrokeRenderer.render_text_pil(
+                            target_image=draw_target,
+                            text=line,
+                            x=line_x,
+                            y=line_y,
+                            font=font,
+                            fill_rgba=l_fill_rgba,
+                            stroke=l_stroke,
+                            shadow=shadow,
+                            is_bold=is_bold
+                        )
 
             if is_rotated:
                 rotated_layer = draw_target.rotate(

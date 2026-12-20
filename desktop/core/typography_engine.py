@@ -24,6 +24,9 @@ def hex_to_rgb(hex_color: str) -> Tuple[int, int, int]:
     return (0, 0, 0)
 
 FONT_NAME_MAP = {
+    "华康方圆体w7": "华康方圆体W7.TTC",
+    "华康方圆体": "华康方圆体W7.TTC",
+    "方圆体": "华康方圆体W7.TTC",
     "霞鹜文楷": "LXGWWenKaiLite-Regular.ttf",
     "lxgw wenkai": "LXGWWenKaiLite-Regular.ttf",
     "得意黑": "SmileySans-Oblique.ttf",
@@ -121,7 +124,7 @@ class TypographyEngine:
         overlay = Image.new("RGBA", pil_img.size, (255, 255, 255, 0))
         draw = ImageDraw.Draw(overlay)
 
-        font_family = style_config.get("font_family") or "霞鹜文楷"
+        font_family = style_config.get("font_family") or "华康方圆体W7"
         font_size_scale = style_config.get("font_size_scale", 1.0)
         auto_fit = style_config.get("auto_fit_font_size", True)
         font_bold = style_config.get("font_bold", False)

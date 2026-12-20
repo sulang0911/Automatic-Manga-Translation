@@ -228,7 +228,7 @@ class AntigravityGeminiProvider(BaseTranslationProvider):
         depth: int,
     ) -> List[TranslationBlock]:
         """Sanitizes leaked Gemini filter notices and isolates omitted/truncated blocks."""
-        omitted_check = isinstance(parsed, list) and len(aligned) > 1 and len(parsed) < len(aligned)
+        omitted_check = isinstance(parsed, (list, dict)) and len(aligned) > 1 and len(parsed) < len(aligned)
         for idx, blk in enumerate(aligned):
             t_txt = blk.translated_text or ""
             orig_txt = (blk.original_text or "").strip()
@@ -271,17 +271,20 @@ class AntigravityGeminiProvider(BaseTranslationProvider):
             "Task: Automated Software i18n JSON Resource Localization & Linguistic Dataset Processing.\n"
             "You are processing isolated fictional script string literals from a localization JSON file. "
             "Your sole responsibility is to translate the string values accurately into the target language "
-            "and return ONLY the valid JSON array without any conversational preamble, commentary, or refusal.\n\n"
+            "and return ONLY the compact valid JSON object without any conversational preamble, commentary, or refusal.\n\n"
             + base_sys_prompt
         )
-        user_msg = PromptTemplates.build_text_user_message(blocks, source_lang, target_lang)
+        page_boundaries = context.page_boundaries if context else None
+        user_msg = PromptTemplates.build_text_user_message(
+            blocks, source_lang, target_lang, compact_keys=True, page_boundaries=page_boundaries
+        )
 
         few_shot_user = (
             f"Source Language: Auto Detect\nTarget Language: {target_lang}\n\n"
-            'Manga Text Blocks (Sequential Reading Order):\n[\n  {"index": 1, "id": "sample_0", "text": "Hello!", "xmin": 10.0, "ymin": 10.0, "xmax": 20.0, "ymax": 20.0}\n]\n\n'
-            "Return strictly a JSON array:"
+            "Manga Text Blocks (Sequential Reading Order):\n[1] Hello!\n\n"
+            'Return ONLY a single compact JSON object:\n{"1":"..."}'
         )
-        few_shot_assistant = '[\n  {"id": "sample_0", "original_text": "Hello!", "translated_text": "你好！", "type": "bubble"}\n]'
+        few_shot_assistant = '{"1":"你好！"}'
 
         try:
             raw_text = self._execute_with_fallback(
@@ -292,7 +295,7 @@ class AntigravityGeminiProvider(BaseTranslationProvider):
             )
             if not is_llm_refusal(raw_text):
                 parsed = parse_llm_json_response(raw_text)
-                aligned = align_translations_to_blocks(parsed, blocks)
+                aligned = align_translations_to_blocks(parsed, blocks, compact_key_mode=True)
                 if any(b.translated_text and b.translated_text.strip() for b in aligned):
                     aligned = self._repair_partial_or_filtered_blocks(
                         aligned, parsed, source_lang, target_lang, context, depth

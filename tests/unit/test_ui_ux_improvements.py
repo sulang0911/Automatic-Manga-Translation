@@ -46,7 +46,7 @@ def test_inspector_panel_block_decoupled_styling(qapp):
 
     # Enable override and modify font & bold for b1
     panel.block_style_override_cb.setChecked(True)
-    panel.block_font_combo.setCurrentIndex(1)  # 幼圆
+    panel.block_font_combo.setCurrentIndex(2)  # 幼圆
     panel.block_bold_cb.setChecked(False)
 
     # Check that b1 has overrides

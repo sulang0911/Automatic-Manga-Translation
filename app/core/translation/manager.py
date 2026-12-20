@@ -3,6 +3,7 @@ app/core/translation/manager.py
 Translation Manager: Provider Registry, Switcher, Credential Store, and Diagnostic Ping.
 """
 from typing import Dict, Type, Optional, List, Any, Callable, Union
+import re
 import numpy as np
 
 from app.core.models import TranslationBlock
@@ -18,6 +19,7 @@ from app.core.translation.custom_provider import CustomOpenAIProvider
 
 
 class TranslationManager:
+    SUPPORTS_PAGE_BATCHING = True
     _instance: Optional['TranslationManager'] = None
     _providers: Dict[str, Type[BaseTranslationProvider]] = {}
 
@@ -275,8 +277,268 @@ class TranslationManager:
                 context=self._chapter_context,
                 progress_callback=progress_callback
             )
+            self._repair_untranslated_blocks(
+                provider, active_blocks, source_lang, target_lang, self._chapter_context
+            )
 
         return _finalize_blocks(tb_blocks)
+
+    @staticmethod
+    def _needs_verbatim_repair(block: TranslationBlock, target_lang: str) -> bool:
+        """Detects blocks dropped or left untranslated in source script after a multi-block call."""
+        orig = (block.original_text or "").strip()
+        if not orig:
+            return False
+        tr = (block.translated_text or "").strip()
+        if not tr:
+            return True
+        if tr != orig:
+            return False
+        tgt = (target_lang or "").lower()
+        target_is_zh = any(k in tgt for k in ("中", "zh", "ch"))
+        if not target_is_zh:
+            return False
+        has_kana = any('\u3040' <= c <= '\u309f' or '\u30a0' <= c <= '\u30ff' for c in orig)
+        has_hangul = any('\uac00' <= c <= '\ud7af' for c in orig)
+        latin_words = re.findall(r'[A-Za-z]{2,}', orig)
+        return has_kana or has_hangul or len(latin_words) >= 2
+
+    def _repair_untranslated_blocks(
+        self,
+        provider: BaseTranslationProvider,
+        blocks: List[TranslationBlock],
+        source_lang: str,
+        target_lang: str,
+        context: Optional[TranslationContext],
+    ) -> None:
+        """Runs a single targeted retry ONLY for blocks omitted/left verbatim in a multi-block batch."""
+        if len(blocks) <= 1:
+            return
+        missed = [b for b in blocks if self._needs_verbatim_repair(b, target_lang)]
+        if not missed or len(missed) == len(blocks):
+            return
+        repair_ctx = TranslationContext(
+            glossary=context.glossary if context else {},
+            character_notes=context.character_notes if context else {},
+            previous_summary=context.previous_summary if context else "",
+            reading_direction=context.reading_direction if context else "rtl",
+            page_boundaries=None,
+        )
+        saved_texts = [b.translated_text for b in missed]
+        for b in missed:
+            b.translated_text = ""
+        try:
+            provider.translate_text_blocks(
+                missed,
+                source_lang=source_lang,
+                target_lang=target_lang,
+                context=repair_ctx,
+                progress_callback=None,
+            )
+        except Exception:
+            for b, prev in zip(missed, saved_texts):
+                if not b.translated_text:
+                    b.translated_text = prev
+
+    def translate_pages(
+        self,
+        pages_blocks: List[List[Union[TranslationBlock, Dict[str, Any]]]],
+        source_lang: str = "自动识别",
+        target_lang: str = "简体中文",
+        onomatopoeia_mode: str = "normal",
+        max_blocks_per_batch: int = 20,
+        max_pages_per_batch: int = 4,
+        max_chars_per_batch: int = 600,
+        progress_callback: Optional[Callable[[int, str], None]] = None,
+    ) -> List[List[Any]]:
+        """
+        Translates multiple consecutive pages while batching adjacent pages into shared LLM
+        requests up to (max_pages_per_batch, max_blocks_per_batch, max_chars_per_batch) to reduce
+        round-trips and prefill overhead while preserving page boundaries and dialogue continuity.
+        """
+        if not pages_blocks:
+            return []
+        if len(pages_blocks) == 1:
+            return [
+                self.translate(
+                    blocks=pages_blocks[0],
+                    mode="text",
+                    source_lang=source_lang,
+                    target_lang=target_lang,
+                    progress_callback=progress_callback,
+                    onomatopoeia_mode=onomatopoeia_mode,
+                )
+            ]
+
+        provider = self.get_active_provider()
+        from app.core.pipeline.utils import is_block_ignored_onomatopoeia
+        from app.core.translation.prompt_templates import normalize_source_lang
+
+        reading_mode = "manga_rtl"
+        if self._chapter_context and self._chapter_context.reading_direction:
+            rd = self._chapter_context.reading_direction.lower()
+            if rd in ("ltr", "western_ltr"):
+                reading_mode = "western_ltr"
+            elif rd in ("ttb", "webtoon_ttb", "vertical"):
+                reading_mode = "webtoon_ttb"
+            elif rd in ("rtl", "manga_rtl"):
+                reading_mode = "manga_rtl"
+        elif source_lang:
+            norm_lang = normalize_source_lang(source_lang)
+            if norm_lang == "en":
+                reading_mode = "western_ltr"
+            elif norm_lang == "ko":
+                reading_mode = "webtoon_ttb"
+
+        page_records: List[Dict[str, Any]] = []
+        for raw_blocks in pages_blocks:
+            is_dict_input = bool(raw_blocks) and isinstance(raw_blocks[0], dict)
+            tb_blocks: List[TranslationBlock] = [
+                b if isinstance(b, TranslationBlock) else TranslationBlock.from_dict(b)
+                for b in (raw_blocks or [])
+            ]
+            has_reading_order = any(b.reading_order > 0 for b in tb_blocks)
+            if has_reading_order:
+                x_mult = 1 if reading_mode == "western_ltr" else -1
+                tb_blocks.sort(key=lambda b: (b.reading_order if b.reading_order > 0 else 9999, x_mult * b.xmin, b.ymin))
+            elif len(tb_blocks) > 1:
+                try:
+                    from app.core.ocr.reading_order import sort_reading_order
+                    tb_blocks = sort_reading_order(tb_blocks, mode=reading_mode)
+                except Exception:
+                    pass
+
+            active_blocks: List[TranslationBlock] = []
+            for b in tb_blocks:
+                if not (b.original_text and b.original_text.strip()) or is_block_ignored_onomatopoeia(b, onomatopoeia_mode):
+                    b.translated_text = ""
+                else:
+                    active_blocks.append(b)
+
+            active_chars = sum(len((b.original_text or "").strip()) for b in active_blocks)
+            page_records.append({
+                "is_dict": is_dict_input,
+                "tb_blocks": tb_blocks,
+                "active": active_blocks,
+                "chars": active_chars,
+            })
+
+        # Local demonstration mode when API key is empty on non-local remote providers
+        ep_lower = (getattr(provider.config, "endpoint", "") or "").lower()
+        is_local_or_custom = (
+            getattr(provider.config, "provider_name", "") in ("custom", "antigravity")
+            or "127.0.0.1" in ep_lower
+            or "localhost" in ep_lower
+        )
+        if not provider.config.api_key and not is_local_or_custom:
+            for rec in page_records:
+                for b in rec["active"]:
+                    if not b.translated_text:
+                        b.translated_text = f"【译】{b.original_text}"
+        else:
+            # Partition pages into consecutive multi-page groups within block/page/char budget
+            groups: List[List[int]] = []
+            cur_group: List[int] = []
+            cur_blocks = 0
+            cur_chars = 0
+            for idx, rec in enumerate(page_records):
+                n_blk = len(rec["active"])
+                if n_blk == 0:
+                    continue
+                n_chr = rec["chars"]
+                if (
+                    cur_group
+                    and (
+                        len(cur_group) >= max_pages_per_batch
+                        or cur_blocks + n_blk > max_blocks_per_batch
+                        or cur_chars + n_chr > max_chars_per_batch
+                    )
+                ):
+                    groups.append(cur_group)
+                    cur_group = []
+                    cur_blocks = 0
+                    cur_chars = 0
+                cur_group.append(idx)
+                cur_blocks += n_blk
+                cur_chars += n_chr
+                if n_blk >= max_blocks_per_batch:
+                    groups.append(cur_group)
+                    cur_group = []
+                    cur_blocks = 0
+                    cur_chars = 0
+            if cur_group:
+                groups.append(cur_group)
+
+            total_groups = max(1, len(groups))
+            for g_idx, group in enumerate(groups):
+                if len(group) == 1 and len(page_records[group[0]]["active"]) > 25:
+                    # Oversized single page: delegate to standard chunking in translate()
+                    rec = page_records[group[0]]
+                    res = self.translate(
+                        blocks=rec["tb_blocks"],
+                        mode="text",
+                        source_lang=source_lang,
+                        target_lang=target_lang,
+                        progress_callback=progress_callback,
+                        onomatopoeia_mode=onomatopoeia_mode,
+                    )
+                    rec["tb_blocks"] = res
+                    continue
+
+                merged_active: List[TranslationBlock] = []
+                boundaries: List[int] = []
+                for p_idx in group:
+                    act = page_records[p_idx]["active"]
+                    merged_active.extend(act)
+                    boundaries.append(len(act))
+
+                batch_ctx = TranslationContext(
+                    glossary=self._chapter_context.glossary,
+                    character_notes=self._chapter_context.character_notes,
+                    previous_summary=self._chapter_context.previous_summary,
+                    reading_direction=self._chapter_context.reading_direction,
+                    page_boundaries=boundaries if len(boundaries) > 1 else None,
+                )
+                try:
+                    provider.translate_text_blocks(
+                        merged_active,
+                        source_lang=source_lang,
+                        target_lang=target_lang,
+                        context=batch_ctx,
+                        progress_callback=progress_callback if total_groups == 1 else None,
+                    )
+                    self._repair_untranslated_blocks(
+                        provider, merged_active, source_lang, target_lang, batch_ctx
+                    )
+                except Exception:
+                    if len(group) == 1:
+                        raise
+                    # Safe fallback: isolate per-page if a multi-page request fails
+                    for p_idx in group:
+                        p_active = page_records[p_idx]["active"]
+                        provider.translate_text_blocks(
+                            p_active,
+                            source_lang=source_lang,
+                            target_lang=target_lang,
+                            context=self._chapter_context,
+                            progress_callback=None,
+                        )
+                        self._repair_untranslated_blocks(
+                            provider, p_active, source_lang, target_lang, self._chapter_context
+                        )
+
+                if progress_callback and total_groups > 1:
+                    pct = int(100 * (g_idx + 1) / total_groups)
+                    progress_callback(pct, f"已完成多页批处理翻译 ({g_idx + 1}/{total_groups})")
+
+        outputs: List[List[Any]] = []
+        for rec in page_records:
+            tb_blocks = rec["tb_blocks"]
+            for rb in tb_blocks:
+                if is_block_ignored_onomatopoeia(rb, onomatopoeia_mode):
+                    rb.translated_text = ""
+            outputs.append([b.to_dict() for b in tb_blocks] if rec["is_dict"] else tb_blocks)
+        return outputs
 
     # Chapter Glossary & Terminology Continuity
     def set_glossary(self, glossary: Dict[str, str]):

@@ -498,7 +498,7 @@ class SettingsDialog(QDialog):
         for label, _ in FONT_CHOICES:
             self.typo_font_combo.addItem(label)
 
-        current_font = getattr(self.config.style, "font_family", "霞鹜文楷")
+        current_font = getattr(self.config.style, "font_family", "华康方圆体W7")
         selected_idx = 0
         for i, (label, real_font) in enumerate(FONT_CHOICES):
             if real_font.lower() in current_font.lower() or current_font.lower() in label.lower():

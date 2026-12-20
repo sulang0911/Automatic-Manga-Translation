@@ -277,9 +277,10 @@ class TranslationBlock:
 class StyleConfig:
     """
     Typography and rendering style configuration for translated manga text.
-    Defaults to cute manga font ('霞鹜文楷'), non-bold, smart 1.30x line spacing, and 3.5px auto stroke width.
+    Defaults to rounded cute manga font ('华康方圆体W7', falling back cleanly to bundled '霞鹜文楷'),
+    non-bold, smart 1.30x line spacing, and 3.5px auto stroke width.
     """
-    font_family: str = "霞鹜文楷"
+    font_family: str = "华康方圆体W7"
     font_size_scale: float = 0.8
     auto_fit_font_size: bool = True
     min_font_size: int = 8

@@ -93,7 +93,7 @@ def test_translation_block_serialization_roundtrip():
 
 def test_style_config_defaults_and_serialization():
     style = StyleConfig()
-    assert style.font_family == "霞鹜文楷"
+    assert style.font_family == "华康方圆体W7"
     assert style.font_bold is False
     assert style.auto_fit_font_size is True
     assert style.min_font_size == 8

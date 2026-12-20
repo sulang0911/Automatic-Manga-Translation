@@ -57,7 +57,10 @@ class GeminiProvider(BaseTranslationProvider):
             progress_callback(20, f"正在向 Gemini ({self.model}) 发送文本翻译请求...")
 
         sys_prompt = self.build_text_system_prompt(source_lang, target_lang, context)
-        user_msg = PromptTemplates.build_text_user_message(blocks, source_lang, target_lang)
+        page_boundaries = context.page_boundaries if context else None
+        user_msg = PromptTemplates.build_text_user_message(
+            blocks, source_lang, target_lang, compact_keys=True, page_boundaries=page_boundaries
+        )
 
         # Build URL
         url = f"{self.endpoint}/v1beta/models/{self.model}:generateContent?key={self.config.api_key}"
@@ -113,7 +116,7 @@ class GeminiProvider(BaseTranslationProvider):
             )
         try:
             parsed = parse_llm_json_response(raw_text)
-            blocks = align_translations_to_blocks(parsed, blocks)
+            blocks = align_translations_to_blocks(parsed, blocks, compact_key_mode=True)
         except Exception:
             return AntigravityGeminiProvider(self.config).translate_text_blocks(
                 blocks, source_lang, target_lang, context=context, progress_callback=progress_callback

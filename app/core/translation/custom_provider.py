@@ -9,7 +9,11 @@ from typing import List, Optional, Callable
 from app.core.models import TranslationBlock
 from app.core.translation.base import (
     BaseTranslationProvider, ProviderConfig,
-    TranslationContext, DiagnosticResult
+    TranslationContext, DiagnosticResult,
+    estimate_compact_max_tokens,
+    is_local_ollama_endpoint,
+    build_local_ollama_chat_request,
+    extract_chat_response_text,
 )
 from app.core.translation.prompt_templates import PromptTemplates
 from app.core.translation.retry_handler import execute_http_request_with_retry
@@ -51,26 +55,40 @@ class CustomOpenAIProvider(BaseTranslationProvider):
             progress_callback(20, f"正在向自定义 API ({self.model}) 发送翻译请求...")
 
         sys_prompt = self.build_text_system_prompt(source_lang, target_lang, context)
-        user_msg = PromptTemplates.build_text_user_message(blocks, source_lang, target_lang)
+        page_boundaries = context.page_boundaries if context else None
+        user_msg = PromptTemplates.build_text_user_message(
+            blocks, source_lang, target_lang, compact_keys=True, page_boundaries=page_boundaries
+        )
 
         headers = {"Content-Type": "application/json"}
         if self.config.api_key and self.config.api_key.lower() not in ["none", ""]:
             headers["Authorization"] = f"Bearer {self.config.api_key}"
 
-        body = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": user_msg}
-            ],
-            "temperature": self.config.temperature
-        }
+        messages = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": user_msg}
+        ]
+        max_tok = self.config.extra_params.get("max_tokens") if self.config.extra_params else None
+        if max_tok is None:
+            max_tok = estimate_compact_max_tokens(blocks, self.model)
 
-        # Prompt asks for a top-level JSON array [...]; avoid response_format=json_object
-        # which forces strict OpenAI-compatible servers to emit a single JSON object.
+        if is_local_ollama_endpoint(self.endpoint):
+            req_url, body = build_local_ollama_chat_request(
+                self.endpoint, self.model, messages, self.config.temperature, max_tok, self.config.extra_params
+            )
+        else:
+            req_url = self.endpoint
+            body = {
+                "model": self.model,
+                "messages": messages,
+                "temperature": self.config.temperature
+            }
+            if max_tok is not None:
+                body["max_tokens"] = max_tok
+
         resp = execute_http_request_with_retry(
             method="POST",
-            url=self.endpoint,
+            url=req_url,
             headers=headers,
             json_payload=body,
             timeout=self.config.timeout_seconds,
@@ -81,9 +99,9 @@ class CustomOpenAIProvider(BaseTranslationProvider):
         )
 
         data = resp.json()
-        raw_text = data["choices"][0]["message"]["content"]
+        raw_text = extract_chat_response_text(data)
         parsed = parse_llm_json_response(raw_text)
-        blocks = align_translations_to_blocks(parsed, blocks)
+        blocks = align_translations_to_blocks(parsed, blocks, compact_key_mode=True)
 
         if progress_callback:
             progress_callback(100, f"自定义 API 成功完成 {len(blocks)} 个气泡翻译")

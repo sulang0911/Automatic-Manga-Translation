@@ -142,22 +142,34 @@ class TranslationEngine:
             progress_callback(20, f"正在向 {self.provider.upper()} ({self.model}) 发送翻译请求...")
 
         from app.core.pipeline import normalize_domain_slang, clean_translation_syntax
+        from app.core.translation.base import (
+            estimate_compact_max_tokens,
+            is_local_ollama_endpoint,
+            build_local_ollama_chat_request,
+            extract_chat_response_text,
+        )
 
-        # Build payload with narrative index and original text anchor
-        items_payload = [
-            {"index": idx + 1, "id": b.get("id"), "original_text": normalize_domain_slang(b.get("original_text", ""))}
-            for idx, b in enumerate(active_blocks)
+        # Asymmetric `[key] text` input + compact JSON output (eliminates echo bloat & copy-bias)
+        raw_ids = [str(b.get("id") or "").strip() for b in active_blocks]
+        use_compact_seq = (
+            len(set(raw_ids)) != len(raw_ids)
+            or any((not rid) or len(rid) > 4 for rid in raw_ids)
+        )
+        keys = [str(idx + 1) if use_compact_seq else raw_ids[idx] for idx in range(len(active_blocks))]
+        lines = [
+            f"[{k}] {normalize_domain_slang(b.get('original_text', '')).replace(chr(13), '').replace(chr(10), chr(10) + '    ')}"
+            for k, b in zip(keys, active_blocks)
         ]
+        first_key = keys[0] if keys else "1"
         user_message = (
             f"Target Language: {self.target_lang}\n"
             f"Source Language: {self.source_lang}\n\n"
-            "Here is the dialogue list from the comic page (in narrative reading order):\n"
-            f"{json.dumps(items_payload, ensure_ascii=False, indent=2)}\n\n"
-            "Translate each block faithfully. Keep each translation strictly bound to its corresponding ID and original text.\n"
-            "Return JSON format:\n"
-            "[\n"
-            '  {"id": "...", "original_text": "...", "translated_text": "..."}\n'
-            "]"
+            "Dialogue list (in narrative reading order):\n"
+            f"{chr(10).join(lines)}\n\n"
+            f"Translate every item faithfully into {self.target_lang} (NEVER copy source text untranslated). "
+            "Return ONLY a single compact JSON object mapping each key to its translation "
+            "(do NOT repeat original text; prefix pure non-verbal hand-drawn SFX with [SFX]):\n"
+            f'{{"{first_key}":"..."}}'
         )
 
         messages = [
@@ -166,15 +178,25 @@ class TranslationEngine:
         ]
 
         url, headers = self._get_api_url_and_headers()
-        body = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": self.temperature,
-            "max_tokens": 2048,
-            "response_format": {"type": "json_object"} if "gpt-4" in self.model or "deepseek" in self.model else None
-        }
-        # Clean None values
-        body = {k: v for k, v in body.items() if v is not None}
+        tb_blocks = [
+            TranslationBlock.from_dict(b) if isinstance(b, dict) else b
+            for b in active_blocks
+        ]
+        max_tok = estimate_compact_max_tokens(tb_blocks, self.model)
+        if is_local_ollama_endpoint(url):
+            url, body = build_local_ollama_chat_request(
+                url, self.model, messages, self.temperature, max_tok
+            )
+        else:
+            body = {
+                "model": self.model,
+                "messages": messages,
+                "temperature": self.temperature,
+                "max_tokens": max_tok or 2048,
+                "response_format": {"type": "json_object"} if "gpt-4" in self.model or "deepseek" in self.model else None
+            }
+            # Clean None values
+            body = {k: v for k, v in body.items() if v is not None}
 
         proxies = self._get_proxies_for_url(url)
         req_kwargs = {"headers": headers, "json": body, "timeout": 120}
@@ -186,19 +208,15 @@ class TranslationEngine:
                 raise RuntimeError(f"API Error ({resp.status_code}): {resp.text}")
 
             result_json = resp.json()
-            raw_content = result_json["choices"][0]["message"]["content"].strip()
+            raw_content = extract_chat_response_text(result_json).strip()
 
             if progress_callback:
                 progress_callback(80, "正在解析翻译结果与对齐气泡...")
 
             parsed_list = self._parse_json_response(raw_content)
 
-            # Robust multi-tier alignment to blocks
-            tb_blocks = [
-                TranslationBlock.from_dict(b) if isinstance(b, dict) else b
-                for b in active_blocks
-            ]
-            aligned_tb = align_translations_to_blocks(parsed_list, tb_blocks)
+            # Robust multi-tier alignment to blocks (compact_key_mode handles "1".."N" directly)
+            aligned_tb = align_translations_to_blocks(parsed_list, tb_blocks, compact_key_mode=True)
 
             for orig_b, aligned_b in zip(active_blocks, aligned_tb):
                 clean_text = re.sub(r'<\|im_end\|>|<\|im_start\|>|</s>|<\|endoftext\|>', '', str(aligned_b.translated_text)).strip()

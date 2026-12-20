@@ -794,7 +794,7 @@ class InspectorPanel(QFrame):
         self.block_style_override_cb.blockSignals(False)
         self.style_controls_box.setEnabled(has_override)
 
-        cur_font = block.get("font_family_override") or getattr(self.config.style, "font_family", "霞鹜文楷")
+        cur_font = block.get("font_family_override") or getattr(self.config.style, "font_family", "华康方圆体W7")
         selected_idx = 0
         for i, (label, real_font) in enumerate(FONT_CHOICES):
             if real_font.lower() in cur_font.lower() or cur_font.lower() in label.lower():

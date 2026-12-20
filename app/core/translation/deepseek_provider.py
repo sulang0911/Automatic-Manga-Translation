@@ -8,7 +8,8 @@ from typing import List, Optional, Callable
 from app.core.models import TranslationBlock
 from app.core.translation.base import (
     BaseTranslationProvider, ProviderConfig,
-    TranslationContext, DiagnosticResult
+    TranslationContext, DiagnosticResult,
+    estimate_compact_max_tokens,
 )
 from app.core.translation.prompt_templates import PromptTemplates
 from app.core.translation.retry_handler import execute_http_request_with_retry
@@ -42,7 +43,10 @@ class DeepSeekProvider(BaseTranslationProvider):
             progress_callback(20, f"正在向 DeepSeek ({self.model}) 发送翻译请求...")
 
         sys_prompt = self.build_text_system_prompt(source_lang, target_lang, context)
-        user_msg = PromptTemplates.build_text_user_message(blocks, source_lang, target_lang)
+        page_boundaries = context.page_boundaries if context else None
+        user_msg = PromptTemplates.build_text_user_message(
+            blocks, source_lang, target_lang, compact_keys=True, page_boundaries=page_boundaries
+        )
 
         url = f"{self.endpoint}/chat/completions"
         headers = {
@@ -58,6 +62,11 @@ class DeepSeekProvider(BaseTranslationProvider):
             ],
             "temperature": self.config.temperature
         }
+        max_tok = self.config.extra_params.get("max_tokens") if self.config.extra_params else None
+        if max_tok is None:
+            max_tok = estimate_compact_max_tokens(blocks, self.model)
+        if max_tok is not None:
+            body["max_tokens"] = max_tok
         # DeepSeek-V3 supports json_object; DeepSeek-R1 reasoner does not
         if "reasoner" not in self.model:
             body["response_format"] = {"type": "json_object"}
@@ -81,7 +90,7 @@ class DeepSeekProvider(BaseTranslationProvider):
             progress_callback(80, "正在解析 DeepSeek 翻译结果...")
 
         parsed = parse_llm_json_response(raw_text)
-        blocks = align_translations_to_blocks(parsed, blocks)
+        blocks = align_translations_to_blocks(parsed, blocks, compact_key_mode=True)
 
         if progress_callback:
             progress_callback(100, f"DeepSeek 成功完成 {len(blocks)} 个气泡翻译")

@@ -29,9 +29,9 @@ def qapp():
 
 
 def test_default_typography_models_and_config():
-    """Verify cute font, non-bold default, 1.30x smart line spacing, and 3.5px auto stroke width across StyleConfig and AppConfig."""
+    """Verify rounded cute font ('华康方圆体W7'), non-bold default, 1.30x smart line spacing, and 3.5px auto stroke width across StyleConfig and AppConfig."""
     cfg = StyleConfig()
-    assert cfg.font_family == "霞鹜文楷"
+    assert cfg.font_family == "华康方圆体W7"
     assert cfg.font_bold is False
     assert pytest.approx(cfg.line_spacing, 0.01) == 1.30
     assert cfg.auto_line_spacing is True
@@ -39,7 +39,7 @@ def test_default_typography_models_and_config():
     assert cfg.auto_stroke_width is True
 
     app_cfg = AppConfig()
-    assert app_cfg.style.font_family == "霞鹜文楷"
+    assert app_cfg.style.font_family == "华康方圆体W7"
     assert app_cfg.style.font_bold is False
     assert pytest.approx(app_cfg.style.line_spacing, 0.01) == 1.30
     assert app_cfg.style.auto_line_spacing is True
@@ -132,7 +132,7 @@ def test_settings_dialog_typography_page(qapp, tmp_path, monkeypatch):
     assert dlg.typo_bold_cb.isChecked() is False
     assert dlg.typo_auto_spacing_cb.isChecked() is True
     assert dlg.typo_auto_stroke_w_cb.isChecked() is True
-    assert "霞鹜文楷" in dlg.typo_font_combo.currentText()
+    assert "华康方圆体W7" in dlg.typo_font_combo.currentText()
 
     # Click apply all
     dlg._on_apply_all()

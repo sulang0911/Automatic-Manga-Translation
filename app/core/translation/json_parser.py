@@ -51,6 +51,18 @@ _GEMINI_FILTER_BANNER_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
+_SFX_PREFIX_RE = re.compile(r'^\s*(?:\[SFX\]|【SFX】)\s*', flags=re.IGNORECASE)
+
+
+def _strip_sfx_prefix(text: str, raw_type: str = "") -> Tuple[str, str, bool]:
+    """Extracts optional compact '[SFX]' marker without losing explicit JSON 'type' fields."""
+    t = (text or "").strip()
+    rt = (raw_type or "").strip()
+    if _SFX_PREFIX_RE.match(t):
+        cleaned = _SFX_PREFIX_RE.sub("", t).strip()
+        return cleaned, "onomatopoeia", True
+    return t, (rt or "bubble"), bool(rt)
+
 
 def contains_llm_filter_banner(text: str) -> bool:
     """Returns True if provider safety/filter boilerplate appears anywhere in text."""
@@ -132,15 +144,37 @@ def parse_llm_json_response(raw_text: str) -> Any:
     except json.JSONDecodeError:
         pass
 
-    # Pass 3b: Decode first valid JSON value when trailing commentary contains brackets/braces
+    # Pass 3b: Decode JSON value(s) when trailing commentary or multiple adjacent JSON objects exist
     decoder = json.JSONDecoder()
     for pos in sorted(p for p in (text.find('['), text.find('{')) if p != -1):
         prefix = text[:pos]
         if prefix.count('[') > prefix.count(']') or prefix.count('{') > prefix.count('}'):
             continue
         try:
-            obj, _ = decoder.raw_decode(text, pos)
-            if isinstance(obj, (list, dict)):
+            obj, end_pos = decoder.raw_decode(text, pos)
+            if isinstance(obj, dict):
+                # Merge consecutive JSON objects (e.g. multi-page {"1":...}\n{"5":...})
+                merged = dict(obj)
+                cursor = end_pos
+                while cursor < len(text):
+                    next_brace = text.find('{', cursor)
+                    if next_brace == -1:
+                        break
+                    gap = text[cursor:next_brace].strip()
+                    # Only bridge clean whitespace / markdown fence / [Page N] headers between objects
+                    if gap and not re.fullmatch(r'(?:```(?:json)?|\[Page\s*\d+\]|Page\s*\d+\s*[:：]?|\s)+', gap, flags=re.IGNORECASE):
+                        break
+                    try:
+                        nxt, next_end = decoder.raw_decode(text, next_brace)
+                    except json.JSONDecodeError:
+                        break
+                    if isinstance(nxt, dict):
+                        merged.update(nxt)
+                        cursor = next_end
+                    else:
+                        break
+                return merged
+            if isinstance(obj, list):
                 return obj
         except json.JSONDecodeError:
             pass
@@ -267,7 +301,26 @@ def _salvage_translation_blocks(text: str) -> List[Dict[str, Any]]:
                 "type": btype
             })
 
-    # Plain text list fallback (e.g. "[id] translated text", "1. [id] translated text", or "1. translated text")
+    # Compact JSON key-value pair salvage (e.g. `"1": "译文"` inside broken object)
+    if not items:
+        kv_matches = re.findall(
+            r'["\']([a-zA-Z0-9_\-]+)["\']\s*:\s*"((?:\\.|[^"\\])*)"',
+            text,
+        )
+        _RESERVED_KEYS = {"id", "block_id", "original_text", "source_text", "orig_text", "translated_text", "translation", "target_text", "type"}
+        for k, v in kv_matches:
+            if k.lower() in _RESERVED_KEYS:
+                continue
+            cleaned_v = v.replace('\\"', '"').replace("\\n", "\n").strip()
+            if cleaned_v:
+                items.append({
+                    "id": k.strip(),
+                    "original_text": "",
+                    "translated_text": cleaned_v,
+                    "type": "bubble",
+                })
+
+    # Plain text list fallback (e.g. "[id] translated text", "1: translated text", or "1. translated text")
     if not items:
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
         for line in lines:
@@ -281,6 +334,18 @@ def _salvage_translation_blocks(text: str) -> List[Dict[str, Any]]:
                         "original_text": "",
                         "translated_text": ltxt,
                         "type": "bubble"
+                    })
+                continue
+            m_colon = re.match(r'^(\d+)\s*[:：]\s*(.+)$', line)
+            if m_colon:
+                lid = m_colon.group(1).strip()
+                ltxt = m_colon.group(2).strip()
+                if ltxt and not ltxt.startswith("```"):
+                    items.append({
+                        "id": lid,
+                        "original_text": "",
+                        "translated_text": ltxt,
+                        "type": "bubble",
                     })
                 continue
             m = re.match(r'^(?:[-*]|\d+[\.\)])\s*(?:\[([a-zA-Z0-9_\-]+)\]|([a-zA-Z0-9_\-]+)\s*[:：])?\s*(.+)$', line)
@@ -341,7 +406,8 @@ def extract_translation_map(parsed_data: Any) -> Dict[str, Dict[str, Any]]:
                     "original_text": str(v.get("original_text", v.get("text", ""))).strip()
                 }
             elif isinstance(v, str):
-                result[str(k)] = {"translated_text": v.strip(), "type": "bubble", "original_text": ""}
+                cleaned_v, btype, _ = _strip_sfx_prefix(v)
+                result[str(k)] = {"translated_text": cleaned_v, "type": btype, "original_text": ""}
     return result
 
 
@@ -378,7 +444,11 @@ def _text_similarity(s1: str, s2: str) -> float:
     return difflib.SequenceMatcher(None, s1_c, s2_c).ratio()
 
 
-def align_translations_to_blocks(parsed_data: Any, blocks: List[TranslationBlock]) -> List[TranslationBlock]:
+def align_translations_to_blocks(
+    parsed_data: Any,
+    blocks: List[TranslationBlock],
+    compact_key_mode: bool = False,
+) -> List[TranslationBlock]:
     """
     Multi-Tier Resilient Alignment Engine (五级鲁棒对齐引擎).
     Guarantees translated texts are assigned to the correct speech bubbles,
@@ -394,54 +464,60 @@ def align_translations_to_blocks(parsed_data: Any, blocks: List[TranslationBlock
         for idx, item in enumerate(parsed_data):
             if isinstance(item, dict):
                 raw_type = str(item.get("type", "") or "").strip()
+                raw_trans = str(item.get("translated_text", item.get("translation", ""))).strip()
+                clean_trans, norm_type, type_explicit = _strip_sfx_prefix(raw_trans, raw_type)
                 candidates.append({
                     "raw_id": str(item.get("id", item.get("block_id", ""))).strip(),
                     "orig_text": str(item.get("original_text", item.get("text", item.get("source_text", "")))).strip(),
-                    "trans_text": str(item.get("translated_text", item.get("translation", ""))).strip(),
-                    "type": raw_type or "bubble",
-                    "_type_explicit": bool(raw_type),
+                    "trans_text": clean_trans,
+                    "type": norm_type,
+                    "_type_explicit": type_explicit,
                     "index": idx
                 })
             elif isinstance(item, str):
+                clean_trans, norm_type, type_explicit = _strip_sfx_prefix(item)
                 candidates.append({
                     "raw_id": "",
                     "orig_text": "",
-                    "trans_text": item.strip(),
-                    "type": "bubble",
-                    "_type_explicit": False,
+                    "trans_text": clean_trans,
+                    "type": norm_type,
+                    "_type_explicit": type_explicit,
                     "index": idx
                 })
     elif isinstance(parsed_data, dict):
         for key in ["translations", "blocks", "data", "results", "result", "items", "dialogues", "output", "response", "content"]:
-            if key in parsed_data and isinstance(parsed_data[key], list):
-                return align_translations_to_blocks(parsed_data[key], blocks)
+            if key in parsed_data and isinstance(parsed_data[key], (list, dict)) and parsed_data[key]:
+                return align_translations_to_blocks(parsed_data[key], blocks, compact_key_mode=compact_key_mode)
         for val in parsed_data.values():
             if isinstance(val, list) and val and isinstance(val[0], dict) and any(
                 k in val[0] for k in ("id", "translated_text", "translation")
             ):
-                return align_translations_to_blocks(val, blocks)
+                return align_translations_to_blocks(val, blocks, compact_key_mode=compact_key_mode)
         # Direct single-block dict: {"id": "...", "translated_text": "..."}
         if isinstance(parsed_data.get("translated_text"), str) or isinstance(parsed_data.get("translation"), str):
-            return align_translations_to_blocks([parsed_data], blocks)
+            return align_translations_to_blocks([parsed_data], blocks, compact_key_mode=compact_key_mode)
         # Direct dict mapping: {id: text} or {id: {translated_text: ...}}
         for idx, (k, v) in enumerate(parsed_data.items()):
             if isinstance(v, dict):
                 raw_type = str(v.get("type", "") or "").strip()
+                raw_trans = str(v.get("translated_text", v.get("translation", ""))).strip()
+                clean_trans, norm_type, type_explicit = _strip_sfx_prefix(raw_trans, raw_type)
                 candidates.append({
                     "raw_id": str(k).strip(),
                     "orig_text": str(v.get("original_text", v.get("text", ""))).strip(),
-                    "trans_text": str(v.get("translated_text", v.get("translation", ""))).strip(),
-                    "type": raw_type or "bubble",
-                    "_type_explicit": bool(raw_type),
+                    "trans_text": clean_trans,
+                    "type": norm_type,
+                    "_type_explicit": type_explicit,
                     "index": idx
                 })
             elif isinstance(v, str):
+                clean_trans, norm_type, type_explicit = _strip_sfx_prefix(v)
                 candidates.append({
                     "raw_id": str(k).strip(),
                     "orig_text": "",
-                    "trans_text": v.strip(),
-                    "type": "bubble",
-                    "_type_explicit": False,
+                    "trans_text": clean_trans,
+                    "type": norm_type,
+                    "_type_explicit": type_explicit,
                     "index": idx
                 })
 
@@ -470,6 +546,20 @@ def align_translations_to_blocks(parsed_data: Any, blocks: List[TranslationBlock
             matched_blocks.add(b_idx)
             matched_candidates.add(c_idx)
             text_verified_blocks.add(b_idx)
+
+    # Compact 1-based sequential key direct binding (immune to reading_order gaps & multi-page collisions)
+    if compact_key_mode:
+        for c_idx, cand in enumerate(candidates):
+            if c_idx in matched_candidates or not cand["trans_text"]:
+                continue
+            raw_k = cand["raw_id"].strip()
+            if raw_k.isdigit():
+                k = int(raw_k)
+                target_b_idx = k - 1
+                if 0 <= target_b_idx < len(blocks) and target_b_idx not in matched_blocks:
+                    assignments[target_b_idx] = cand
+                    matched_blocks.add(target_b_idx)
+                    matched_candidates.add(c_idx)
 
     # Tier 2: Exact ID match
     for c_idx, cand in enumerate(candidates):

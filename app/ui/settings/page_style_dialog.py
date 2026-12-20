@@ -22,7 +22,8 @@ from app.ui.theme.tokens import get_tokens, build_stylesheet
 
 
 FONT_CHOICES = [
-    ("霞鹜文楷 (日漫可爱 - 推荐)", "霞鹜文楷"),
+    ("华康方圆体W7 (圆润可爱 - 默认)", "华康方圆体W7"),
+    ("霞鹜文楷 (日漫可爱)", "霞鹜文楷"),
     ("幼圆 (圆润可爱)", "幼圆"),
     ("得意黑 (潮流漫画)", "得意黑"),
     ("Comic Sans MS (卡通英文)", "Comic Sans MS"),

@@ -167,7 +167,7 @@ def test_inspector_panel_style_controls(qapp):
 
     # Enable block-level override
     panel.block_style_override_cb.setChecked(True)
-    panel.block_font_combo.setCurrentIndex(1)  # 幼圆
+    panel.block_font_combo.setCurrentIndex(2)  # 幼圆
     assert panel.selected_block["font_family_override"] == "幼圆"
     assert cfg.style.font_family != "幼圆"  # Global config remains isolated and clean!
 

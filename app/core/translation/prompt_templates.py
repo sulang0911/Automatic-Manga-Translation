@@ -160,17 +160,13 @@ class PromptTemplates:
             + "4. Expressive Onomatopoeia & Comic Vocalizations:\n"
             "   - Preserve dramatic punctuation (！？, ……, 〜, ッ) and emotional intensity without robotic literal translation.\n"
             "   - Interjections, sighs, and manga sound effects (SFX) must be translated into idiomatic comic sound effects matching context rather than omitted or transcribed as meaningless noise.\n"
-            "5. Classification Guidelines for 'type':\n"
-            "   - 'bubble': All spoken dialogue, narration captions, subtitles, speaker-labeled lines (e.g. (Name) ...), or thoughts — INCLUDING floating/unboxed dialogue printed directly over artwork without a drawn speech bubble.\n"
-            "   - 'onomatopoeia': ONLY pure non-verbal hand-drawn sound effects (SFX, e.g. ドキドキ, バン, ドン, KNOCK!!, CRASH) or pure action noises; NEVER classify spoken dialogue sentences, narration, or speaker-tagged lines as 'onomatopoeia'.\n"
-            "6. Output Format & Strict One-to-One Alignment:\n"
-            "   - Return ONLY a valid JSON array of objects. No introductory commentary, no trailing remarks.\n"
-            "   - Each object MUST correspond strictly to one input block and contain:\n"
-            "     * 'id': string matching the exact input block ID (do NOT renumber or swap IDs).\n"
-            "     * 'original_text': the original source text of this block (used as verification anchor).\n"
-            "     * 'translated_text': localized translation string.\n"
-            "     * 'type': 'bubble' or 'onomatopoeia'.\n"
-            "   - CRITICAL: Never swap the translations or IDs of different speech bubbles.\n"
+            "5. Classification Guidelines for Pure SFX ([SFX] prefix):\n"
+            "   - Ordinary spoken dialogue, narration captions, subtitles, speaker-labeled lines (e.g. (Name) ...), or thoughts — INCLUDING floating/unboxed dialogue printed directly over artwork without a drawn speech bubble — MUST have NO prefix.\n"
+            "   - ONLY for pure non-verbal hand-drawn sound effects (SFX, e.g. ドキドキ, バン, ドン, KNOCK!!, CRASH) or pure action noises, prefix the translation with '[SFX]' (e.g. '[SFX]咚！'). NEVER tag spoken dialogue sentences or narration with '[SFX]'.\n"
+            "6. Compact Output Format & Strict One-to-One Alignment:\n"
+            "   - Return ONLY a single compact valid JSON object mapping each input key to its localized translation string. Do NOT echo original text, coordinates, extra fields, or commentary.\n"
+            '   - Format: {"1":"translated text 1","2":"translated text 2"}\n'
+            "   - CRITICAL: Preserve every input key verbatim and never swap translations between keys.\n"
         )
 
         if context and context.glossary:
@@ -186,31 +182,62 @@ class PromptTemplates:
     def build_text_user_message(
         blocks: List[TranslationBlock],
         source_lang: str,
-        target_lang: str
+        target_lang: str,
+        compact_keys: bool = False,
+        page_boundaries: Optional[List[int]] = None,
     ) -> str:
-        payload = [
-            {
-                "index": idx + 1,
-                "id": b.id,
-                "text": b.original_text,
-                "xmin": round(b.xmin, 1),
-                "ymin": round(b.ymin, 1),
-                "xmax": round(b.xmax, 1),
-                "ymax": round(b.ymax, 1)
-            }
-            for idx, b in enumerate(blocks)
-        ]
         is_auto = PromptTemplates.is_auto_source_lang(source_lang)
         src_label = "Auto Detect (Identify Japanese, Korean, English, etc. per block)" if is_auto else source_lang
+
+        def _key_for(idx: int, blk: TranslationBlock) -> str:
+            return str(idx + 1) if compact_keys else str(blk.id)
+
+        page_note = ""
+        if page_boundaries and len(page_boundaries) > 1 and sum(page_boundaries) == len(blocks):
+            spans: List[str] = []
+            offset = 0
+            for page_num, count in enumerate(page_boundaries, 1):
+                if count <= 0:
+                    continue
+                start_k = _key_for(offset, blocks[offset])
+                end_k = _key_for(offset + count - 1, blocks[offset + count - 1])
+                spans.append(f"Page {page_num} ({start_k}" + (f"-{end_k})" if count > 1 else ")"))
+                offset += count
+            if spans:
+                page_note = f"Pages: {', '.join(spans)}\n"
+
+        # Use asymmetric plain-text `[key] text` input + compact JSON output to break
+        # autoregressive verbatim-copy bias on 7B-9B local models while minimizing tokens.
+        lines: List[str] = []
+        for idx, b in enumerate(blocks):
+            k = _key_for(idx, b)
+            txt = (b.original_text or "").replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\n    ")
+            lines.append(f"[{k}] {txt}")
+        body_text = "\n".join(lines)
+
+        example_key = _key_for(0, blocks[0]) if blocks else "1"
+        tgt_lower = (target_lang or "").lower()
+        if any(k in tgt_lower for k in ("中", "zh", "ch")):
+            instruction = (
+                f"请将以上每条台词忠实翻译为{target_lang}（严禁照抄原文或漏翻），"
+                f"仅返回一个紧凑 JSON 对象，键为序号字符串、值为译文"
+                f"（不要复述原文；仅纯画面手绘拟声词在译文前加 [SFX]）：\n"
+                f'{{"{example_key}":"..."}}'
+            )
+        else:
+            instruction = (
+                f"Translate every item faithfully into {target_lang} (NEVER copy source text untranslated). "
+                "Return ONLY a single compact JSON object mapping each key to its translation "
+                "(do NOT repeat original text; prefix pure non-verbal hand-drawn SFX with [SFX]):\n"
+                f'{{"{example_key}":"..."}}'
+            )
         return (
             f"Source Language: {src_label}\n"
-            f"Target Language: {target_lang}\n\n"
+            f"Target Language: {target_lang}\n"
+            f"{page_note}\n"
             f"Manga Text Blocks (Sequential Reading Order):\n"
-            f"{json.dumps(payload, ensure_ascii=False, indent=2)}\n\n"
-            "Translate all blocks faithfully in sequential reading order. "
-            "Ensure every translation is strictly bound to its corresponding block ID and original text. "
-            "Return strictly a JSON array:\n"
-            '[\n  {"id": "...", "original_text": "...", "translated_text": "...", "type": "bubble"}\n]'
+            f"{body_text}\n\n"
+            f"{instruction}"
         )
 
     @staticmethod
