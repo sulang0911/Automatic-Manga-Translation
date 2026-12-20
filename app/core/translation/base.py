@@ -20,6 +20,198 @@ class TranslationContext:
 
 _REASONING_MODEL_MARKERS = ("reasoner", "deepseek-r1", "-r1", ":r1", "thinking", "qwq", "o1-", "o3-", "o4-")
 
+LOCAL_OLLAMA_JA_MODEL = "sakura-14b-qwen3"
+LOCAL_OLLAMA_EN_MODEL = "huihui_ai/qwen3-abliterated:14b"
+
+SAKURA_SYSTEM_PROMPT = (
+    "你是一个轻小说翻译模型，可以流畅通顺地以日本轻小说的风格将日文翻译成简体中文，"
+    "并联系上下文正确使用人称代词，不擅自添加原文中没有的代词。"
+)
+
+_OLLAMA_TAGS_CACHE: Dict[str, Any] = {"base": "", "ts": 0.0, "models": None}
+
+
+def is_sakura_model(model: str) -> bool:
+    return "sakura" in (model or "").strip().lower()
+
+
+def is_qwen3_model(model: str) -> bool:
+    return "qwen3" in (model or "").strip().lower()
+
+
+def _ollama_base_url(endpoint: str) -> str:
+    import re
+    return re.sub(r'/v\d+(?:/chat/completions)?$|/api/chat$', '', (endpoint or "").strip().rstrip('/'))
+
+
+def _get_installed_ollama_models(endpoint: str) -> Optional[set]:
+    """Queries local Ollama `/api/tags` (cached 30s, 0.5s timeout); returns None if unreachable."""
+    import time
+    import requests
+    base = _ollama_base_url(endpoint)
+    if not base:
+        return None
+    now = time.monotonic()
+    if _OLLAMA_TAGS_CACHE["base"] == base and (now - _OLLAMA_TAGS_CACHE["ts"]) < 30.0:
+        return _OLLAMA_TAGS_CACHE["models"]
+    try:
+        resp = requests.get(f"{base}/api/tags", timeout=0.5, proxies={"http": None, "https": None})
+        if resp.status_code == 200:
+            data = resp.json()
+            names = {str(m.get("name", "")).strip().lower() for m in data.get("models", []) if m.get("name")}
+            _OLLAMA_TAGS_CACHE.update({"base": base, "ts": now, "models": names})
+            return names
+    except Exception:
+        pass
+    _OLLAMA_TAGS_CACHE.update({"base": base, "ts": now, "models": None})
+    return None
+
+
+def _ollama_model_installed(name: str, installed: set) -> bool:
+    n = (name or "").strip().lower()
+    if not n:
+        return False
+    return (n in installed) or (f"{n}:latest" in installed) or (n.endswith(":latest") and n[:-7] in installed)
+
+
+def resolve_local_ollama_model(
+    configured_model: str,
+    source_lang: str,
+    blocks: Optional[List[TranslationBlock]] = None,
+    endpoint: str = "",
+) -> str:
+    """
+    Routes local Ollama translation by source language:
+    - Japanese ('ja' or auto-detected kana) -> sakura-14b-qwen3
+    - English  ('en' or auto-detected latin) -> huihui_ai/qwen3-abliterated:14b
+    Falls back cleanly to `configured_model` if local Ollama tags prove the target model is not installed.
+    """
+    import re
+    from app.core.translation.prompt_templates import normalize_source_lang
+
+    norm = normalize_source_lang(source_lang)
+    target = configured_model
+
+    if norm == "ja":
+        target = LOCAL_OLLAMA_JA_MODEL
+    elif norm == "en":
+        target = LOCAL_OLLAMA_EN_MODEL
+    elif norm == "auto" and blocks:
+        sample = " ".join((b.original_text or "").strip() for b in blocks if b.original_text)
+        kana_cnt = sum(1 for c in sample if '\u3040' <= c <= '\u309f' or '\u30a0' <= c <= '\u30ff')
+        latin_words = re.findall(r'[A-Za-z]{2,}', sample)
+        if kana_cnt >= 2 or (kana_cnt >= 1 and len(latin_words) < 3):
+            target = LOCAL_OLLAMA_JA_MODEL
+        elif len(latin_words) >= 3 and kana_cnt == 0:
+            target = LOCAL_OLLAMA_EN_MODEL
+    elif is_sakura_model(configured_model):
+        # Sakura is specialized for Japanese->Chinese; avoid routing Korean/other languages through it
+        target = LOCAL_OLLAMA_EN_MODEL
+
+    if endpoint and target != configured_model:
+        installed = _get_installed_ollama_models(endpoint)
+        if installed is not None and not _ollama_model_installed(target, installed):
+            if _ollama_model_installed(configured_model, installed):
+                return configured_model
+    return target
+
+
+def build_sakura_messages(
+    blocks: List[TranslationBlock],
+    context: Optional[TranslationContext] = None,
+) -> List[Dict[str, str]]:
+    """Builds official SakuraLLM line-by-line prompt (with optional GPT glossary)."""
+    import re
+    lines = [re.sub(r'\s+', ' ', (b.original_text or "").strip()) for b in blocks]
+    src_body = "\n".join(lines)
+    if context and context.glossary:
+        dict_lines = [f"{k}->{v}" for k, v in context.glossary.items() if k and v]
+        user_msg = (
+            "根据以下术语表（可以为空）：\n"
+            + "\n".join(dict_lines)
+            + "\n将下面的日文文本根据对应关系和备注翻译成中文：\n"
+            + src_body
+        )
+    else:
+        user_msg = f"将下面的日文文本翻译成中文：\n{src_body}"
+    return [
+        {"role": "system", "content": SAKURA_SYSTEM_PROMPT},
+        {"role": "user", "content": user_msg},
+    ]
+
+
+def parse_sakura_line_response(raw_text: str) -> List[str]:
+    """Extracts translated lines from SakuraLLM response after stripping any reasoning tags."""
+    import re
+    cleaned = re.sub(
+        r'<(?:think|thought|reasoning)>[\s\S]*?</(?:think|thought|reasoning)>',
+        '',
+        raw_text or "",
+        flags=re.IGNORECASE,
+    ).strip()
+    return [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+
+
+def translate_blocks_with_sakura(
+    blocks: List[TranslationBlock],
+    endpoint: str,
+    model: str,
+    context: Optional[TranslationContext],
+    request_fn: Callable[[str, Dict[str, Any]], Dict[str, Any]],
+    extra_params: Optional[Dict[str, Any]] = None,
+) -> List[TranslationBlock]:
+    """
+    Translates Japanese blocks using SakuraLLM's native line-by-line format.
+    If output line count diverges from input block count, recursively splits by page
+    boundaries or midpoint so translations never shift across speech bubbles.
+    """
+    if not blocks:
+        return []
+
+    messages = build_sakura_messages(blocks, context)
+    max_tok = (extra_params or {}).get("max_tokens")
+    if max_tok is None:
+        max_tok = estimate_compact_max_tokens(blocks, model)
+    url, body = build_local_ollama_chat_request(
+        endpoint, model, messages, temperature=0.1, max_tokens=max_tok, extra_params=extra_params
+    )
+    data = request_fn(url, body)
+    raw_text = extract_chat_response_text(data)
+    lines = parse_sakura_line_response(raw_text)
+
+    if len(lines) == len(blocks):
+        for blk, tr in zip(blocks, lines):
+            blk.translated_text = tr
+        return blocks
+
+    if len(blocks) == 1:
+        blocks[0].translated_text = " ".join(lines).strip() or blocks[0].original_text
+        return blocks
+
+    # Split safely along page boundaries (if multi-page) or midpoint to guarantee 1:1 line alignment
+    boundaries = context.page_boundaries if (context and context.page_boundaries) else None
+    if boundaries and len(boundaries) > 1 and sum(boundaries) == len(blocks):
+        offset = 0
+        single_ctx = TranslationContext(
+            glossary=context.glossary,
+            character_notes=context.character_notes,
+            previous_summary=context.previous_summary,
+            reading_direction=context.reading_direction,
+            page_boundaries=None,
+        )
+        for cnt in boundaries:
+            if cnt > 0:
+                translate_blocks_with_sakura(
+                    blocks[offset:offset + cnt], endpoint, model, single_ctx, request_fn, extra_params
+                )
+            offset += cnt
+        return blocks
+
+    mid = len(blocks) // 2
+    translate_blocks_with_sakura(blocks[:mid], endpoint, model, context, request_fn, extra_params)
+    translate_blocks_with_sakura(blocks[mid:], endpoint, model, context, request_fn, extra_params)
+    return blocks
+
 
 def estimate_compact_max_tokens(blocks: List[TranslationBlock], model: str = "") -> Optional[int]:
     """
@@ -52,29 +244,42 @@ def build_local_ollama_chat_request(
 ) -> tuple[str, Dict[str, Any]]:
     """
     Builds a native Ollama `/api/chat` payload with bounded `num_ctx` (default 4096,
-    auto-scaling up to 8192 for large prompts). Saves ~1.9GB KV VRAM on models with
-    65536 default context and improves decode throughput without changing model weights.
+    auto-scaling up to 8192 for large prompts) and `"think": false` for Qwen3 models.
+    Saves ~1.9GB KV VRAM on models with 65536 default context and avoids slow CoT overhead.
     """
-    import re
-    base = re.sub(r'/v\d+(?:/chat/completions)?$', '', (endpoint or "").strip().rstrip('/'))
+    base = _ollama_base_url(endpoint)
     url = f"{base}/api/chat"
     # Keep num_ctx stable (4096) across requests so Ollama never reloads the model or
     # flushes its prefix KV cache between batches; only bump to 8192 for huge prompts (>6000 chars).
     prompt_chars = sum(len(str(m.get("content", ""))) for m in messages)
     default_ctx = 4096 if prompt_chars <= 6000 else 8192
-    num_ctx = int((extra_params or {}).get("num_ctx", default_ctx))
-    options: Dict[str, Any] = {
-        "temperature": temperature,
-        "num_ctx": num_ctx,
-    }
+    ep = extra_params or {}
+    num_ctx = int(ep.get("num_ctx", default_ctx))
+    if is_sakura_model(model):
+        options: Dict[str, Any] = {
+            "temperature": float(ep.get("temperature", 0.1)),
+            "top_p": float(ep.get("top_p", 0.3)),
+            "top_k": int(ep.get("top_k", 40)),
+            "repeat_penalty": float(ep.get("repeat_penalty", 1.05)),
+            "num_ctx": num_ctx,
+        }
+    else:
+        options = {
+            "temperature": temperature,
+            "num_ctx": num_ctx,
+        }
     if max_tokens is not None:
         options["num_predict"] = max_tokens
-    body = {
+    body: Dict[str, Any] = {
         "model": model,
         "messages": messages,
         "stream": False,
         "options": options,
     }
+    if "think" in ep:
+        body["think"] = ep["think"]
+    elif is_qwen3_model(model) and "thinking" not in (model or "").lower():
+        body["think"] = False
     return url, body
 
 
@@ -207,10 +412,14 @@ class BaseTranslationProvider(ABC):
         context: Optional[TranslationContext] = None,
     ) -> str:
         """Composes the normalized persona prompt with concise structural and context rules."""
-        from app.core.config import normalize_system_prompt
+        from app.core.config import DEFAULT_SYSTEM_PROMPT, LOCAL_FANSUB_SYSTEM_PROMPT, normalize_system_prompt
         from app.core.translation.prompt_templates import normalize_source_lang
 
-        parts = [normalize_system_prompt(self.config.system_prompt).strip()]
+        norm_prompt = normalize_system_prompt(self.config.system_prompt).strip()
+        eff_ep = getattr(self, "endpoint", "") or self.config.endpoint
+        if is_local_ollama_endpoint(eff_ep) and norm_prompt == DEFAULT_SYSTEM_PROMPT.strip():
+            norm_prompt = LOCAL_FANSUB_SYSTEM_PROMPT.strip()
+        parts = [norm_prompt]
         norm = normalize_source_lang(source_lang)
         rd = (context.reading_direction or "").lower() if context and context.reading_direction else ""
         if rd in ("ltr", "western_ltr") or (not rd and norm == "en"):

@@ -2,12 +2,12 @@ import json
 import re
 import requests
 from typing import List, Dict, Any, Optional
-from app.core.config import DEFAULT_SYSTEM_PROMPT, normalize_system_prompt
+from app.core.config import DEFAULT_SYSTEM_PROMPT, LOCAL_FANSUB_SYSTEM_PROMPT, normalize_system_prompt
 from app.core.models import TranslationBlock
 from app.core.translation.json_parser import align_translations_to_blocks, parse_llm_json_response
 
 class TranslationEngine:
-    def __init__(self, provider: str = "openai", api_key: str = "1", model: str = "richardyoung/qwen2.5-7b-instruct-abliterated:Q5_K_M",
+    def __init__(self, provider: str = "openai", api_key: str = "1", model: str = "huihui_ai/qwen3-abliterated:14b",
                  custom_endpoint: str = "", target_lang: str = "简体中文",
                  source_lang: str = "自动识别", temperature: float = 0.2, system_prompt: str = ""):
         prov_norm = (provider or "openai").strip().lower()
@@ -145,9 +145,60 @@ class TranslationEngine:
         from app.core.translation.base import (
             estimate_compact_max_tokens,
             is_local_ollama_endpoint,
+            is_sakura_model,
+            resolve_local_ollama_model,
             build_local_ollama_chat_request,
             extract_chat_response_text,
+            translate_blocks_with_sakura,
         )
+
+        url, headers = self._get_api_url_and_headers()
+        tb_blocks = [
+            TranslationBlock.from_dict(b) if isinstance(b, dict) else b
+            for b in active_blocks
+        ]
+        is_local = is_local_ollama_endpoint(url)
+        effective_model = (
+            resolve_local_ollama_model(self.model, self.source_lang, tb_blocks, endpoint=url)
+            if is_local else self.model
+        )
+        proxies = self._get_proxies_for_url(url)
+
+        if is_local and is_sakura_model(effective_model):
+            try:
+                def _sakura_req(req_url: str, req_body: dict) -> dict:
+                    rk = {"headers": headers, "json": req_body, "timeout": 120}
+                    if proxies:
+                        rk["proxies"] = proxies
+                    r = requests.post(req_url, **rk)
+                    if r.status_code != 200:
+                        raise RuntimeError(f"API Error ({r.status_code}): {r.text}")
+                    return r.json()
+
+                aligned_tb = translate_blocks_with_sakura(
+                    blocks=tb_blocks,
+                    endpoint=url,
+                    model=effective_model,
+                    context=None,
+                    request_fn=_sakura_req,
+                )
+                for orig_b, aligned_b in zip(active_blocks, aligned_tb):
+                    clean_text = re.sub(r'<\|im_end\|>|<\|im_start\|>|</s>|<\|endoftext\|>', '', str(aligned_b.translated_text)).strip()
+                    clean_text = clean_translation_syntax(clean_text, str(orig_b.get("original_text", "")))
+                    if isinstance(orig_b, dict):
+                        orig_b["translated_text"] = clean_text
+                    else:
+                        orig_b.translated_text = clean_text
+                _clear_ignored_onomatopoeia()
+                if progress_callback:
+                    progress_callback(100, f"成功完成 {len(active_blocks)} 个对话气泡翻译")
+                return blocks
+            except Exception as e:
+                print(f"[-] Translation request failed: {e}")
+                for b in active_blocks:
+                    if not b.get("translated_text"):
+                        b["translated_text"] = f"[翻译错误: {e}]"
+                raise e
 
         # Asymmetric `[key] text` input + compact JSON output (eliminates echo bloat & copy-bias)
         raw_ids = [str(b.get("id") or "").strip() for b in active_blocks]
@@ -172,33 +223,32 @@ class TranslationEngine:
             f'{{"{first_key}":"..."}}'
         )
 
+        eff_sys_prompt = (
+            LOCAL_FANSUB_SYSTEM_PROMPT
+            if (is_local and self.system_prompt.strip() == DEFAULT_SYSTEM_PROMPT.strip())
+            else self.system_prompt
+        )
         messages = [
-            {"role": "system", "content": self.system_prompt},
+            {"role": "system", "content": eff_sys_prompt},
             {"role": "user", "content": user_message}
         ]
 
-        url, headers = self._get_api_url_and_headers()
-        tb_blocks = [
-            TranslationBlock.from_dict(b) if isinstance(b, dict) else b
-            for b in active_blocks
-        ]
-        max_tok = estimate_compact_max_tokens(tb_blocks, self.model)
-        if is_local_ollama_endpoint(url):
+        max_tok = estimate_compact_max_tokens(tb_blocks, effective_model)
+        if is_local:
             url, body = build_local_ollama_chat_request(
-                url, self.model, messages, self.temperature, max_tok
+                url, effective_model, messages, self.temperature, max_tok
             )
         else:
             body = {
-                "model": self.model,
+                "model": effective_model,
                 "messages": messages,
                 "temperature": self.temperature,
                 "max_tokens": max_tok or 2048,
-                "response_format": {"type": "json_object"} if "gpt-4" in self.model or "deepseek" in self.model else None
+                "response_format": {"type": "json_object"} if "gpt-4" in effective_model or "deepseek" in effective_model else None
             }
             # Clean None values
             body = {k: v for k, v in body.items() if v is not None}
 
-        proxies = self._get_proxies_for_url(url)
         req_kwargs = {"headers": headers, "json": body, "timeout": 120}
         if proxies:
             req_kwargs["proxies"] = proxies

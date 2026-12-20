@@ -48,6 +48,21 @@ DEFAULT_SYSTEM_PROMPT = (
     "4. 输出规范：严格遵从指定输出格式，仅输出与各气泡对应的最终译文，不附加任何寒暄、解释、评论或多余续写。"
 )
 
+LOCAL_FANSUB_SYSTEM_PROMPT = (
+    "你是资深中文漫画汉化组主翻，负责将漫画台词精准、自然、有代入感地翻译为【中国大陆标准简体中文】。\n\n"
+    "【强制翻译规范】\n"
+    "1. 纯简体与地道口语：严禁出现任何繁体字（如莊、遊、樂、獎、請、體、說、們、氣、樣、對、點、還等）。"
+    "对白必须简短、口语化、有情绪张力，贴合漫画气泡排版空间，杜绝书面腔、翻译腔和过度礼貌。\n"
+    "2. 忠实原意与无删减：完全忠实于虚构漫画剧情中的情绪、粗口、调情、喘息与亲密对白，严禁回避、软化、说教或删减。\n"
+    "3. OCR 错字智能纠偏：输入来自漫画 OCR，可能存在缺字、拼写错误、词间断行或误识符号（如连写词或残缺字母）。"
+    "必须结合上下文还原真实语义来翻译，严禁把 OCR 噪点硬音译成怪人名或无意义词汇。\n"
+    "4. 人名与专词统一：日漫角色名优先采用常见汉字译名（如 Mikoto→美琴、Kurosao→黑须、Ayaka→彩香/绫香、Sango→珊瑚、Hayate→疾风），"
+    "同一角色前后称呼必须完全一致；校园/赛制等日漫惯用词按汉化习惯译出（如 Inter-High→全国高中联赛）；"
+    "作品代号、英文标题或组织名（如 SOWING）保留原貌或按剧情意译，切勿望文生义。\n"
+    "5. 语气与标点：保留漫画情感标点（！？、……、～、♡、♪），自然本土化喘息与感叹词；跨气泡拆分的长句保持语法和语气连贯。\n"
+    "6. 格式铁律：严格遵从指定输出格式，仅输出最终译文，不要附加任何解释、注释或多余外层引号。"
+)
+
 
 def normalize_system_prompt(prompt: Optional[str]) -> str:
     """Upgrade untouched legacy default prompts to the diplomatic default while preserving custom edits."""
@@ -61,7 +76,7 @@ def normalize_system_prompt(prompt: Optional[str]) -> str:
 class LLMConfig:
     provider: str = "openai"
     api_key: str = "1"
-    model: str = "richardyoung/qwen2.5-7b-instruct-abliterated:Q5_K_M"
+    model: str = "huihui_ai/qwen3-abliterated:14b"
     endpoint: str = "http://127.0.0.1:11434/v1"
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
     temperature: float = 0.2

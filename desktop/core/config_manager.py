@@ -9,7 +9,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # Translation LLM Provider Settings
     "provider": "openai",  # "deepseek" | "openai" | "gemini" | "custom"
     "api_key": "1",
-    "model": "richardyoung/qwen2.5-7b-instruct-abliterated:Q5_K_M",
+    "model": "huihui_ai/qwen3-abliterated:14b",
     "custom_endpoint": "http://127.0.0.1:11434/v1",
     "target_lang": "简体中文",
     "source_lang": "自动识别",

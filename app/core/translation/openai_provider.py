@@ -12,8 +12,11 @@ from app.core.translation.base import (
     TranslationContext, DiagnosticResult,
     estimate_compact_max_tokens,
     is_local_ollama_endpoint,
+    is_sakura_model,
+    resolve_local_ollama_model,
     build_local_ollama_chat_request,
     extract_chat_response_text,
+    translate_blocks_with_sakura,
 )
 from app.core.translation.prompt_templates import PromptTemplates
 from app.core.translation.retry_handler import execute_http_request_with_retry
@@ -43,8 +46,46 @@ class OpenAIProvider(BaseTranslationProvider):
         if not blocks:
             return []
 
+        is_local = is_local_ollama_endpoint(self.endpoint)
+        effective_model = (
+            resolve_local_ollama_model(self.model, source_lang, blocks, endpoint=self.endpoint)
+            if is_local else self.model
+        )
+
         if progress_callback:
-            progress_callback(20, f"正在向 OpenAI ({self.model}) 发送文本翻译请求...")
+            progress_callback(20, f"正在向 OpenAI ({effective_model}) 发送文本翻译请求...")
+
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.config.api_key}"
+        }
+
+        if is_local and is_sakura_model(effective_model):
+            def _sakura_req(req_url: str, req_body: dict) -> dict:
+                r = execute_http_request_with_retry(
+                    method="POST",
+                    url=req_url,
+                    headers=headers,
+                    json_payload=req_body,
+                    timeout=self.config.timeout_seconds,
+                    max_retries=self.config.max_retries,
+                    provider_name="OpenAI",
+                    progress_callback=progress_callback,
+                    proxies=self.resolve_proxies()
+                )
+                return r.json()
+
+            blocks = translate_blocks_with_sakura(
+                blocks=blocks,
+                endpoint=self.endpoint,
+                model=effective_model,
+                context=context,
+                request_fn=_sakura_req,
+                extra_params=self.config.extra_params,
+            )
+            if progress_callback:
+                progress_callback(100, f"OpenAI ({effective_model}) 成功完成 {len(blocks)} 个气泡翻译")
+            return blocks
 
         sys_prompt = self.build_text_system_prompt(source_lang, target_lang, context)
         page_boundaries = context.page_boundaries if context else None
@@ -52,26 +93,22 @@ class OpenAIProvider(BaseTranslationProvider):
             blocks, source_lang, target_lang, compact_keys=True, page_boundaries=page_boundaries
         )
 
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {self.config.api_key}"
-        }
         messages = [
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": user_msg}
         ]
         max_tok = self.config.extra_params.get("max_tokens") if self.config.extra_params else None
         if max_tok is None:
-            max_tok = estimate_compact_max_tokens(blocks, self.model)
+            max_tok = estimate_compact_max_tokens(blocks, effective_model)
 
-        if is_local_ollama_endpoint(self.endpoint):
+        if is_local:
             url, body = build_local_ollama_chat_request(
-                self.endpoint, self.model, messages, self.config.temperature, max_tok, self.config.extra_params
+                self.endpoint, effective_model, messages, self.config.temperature, max_tok, self.config.extra_params
             )
         else:
             url = f"{self.endpoint}/chat/completions"
             body = {
-                "model": self.model,
+                "model": effective_model,
                 "messages": messages,
                 "temperature": self.config.temperature
             }

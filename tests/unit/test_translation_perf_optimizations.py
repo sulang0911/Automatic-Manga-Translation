@@ -149,10 +149,114 @@ def test_local_ollama_chat_request_bounds_num_ctx_and_extracts_response():
     )
     assert url == "http://127.0.0.1:11434/api/chat"
     assert body["stream"] is False
+    assert body["think"] is False
     assert body["options"]["num_ctx"] == 4096
     assert body["options"]["num_predict"] == 256
     assert extract_chat_response_text({"message": {"content": '{"1":"早安"}'}}) == '{"1":"早安"}'
     assert extract_chat_response_text({"choices": [{"message": {"content": '{"1":"早安"}'}}]}) == '{"1":"早安"}'
+
+    # Non-Qwen3 models should not have forced think=False; explicit override respected
+    _, llama_body = build_local_ollama_chat_request(
+        "http://127.0.0.1:11434/v1", "llama3:8b", [{"role": "user", "content": "hi"}], 0.3, 128
+    )
+    assert "think" not in llama_body
+    _, override_body = build_local_ollama_chat_request(
+        "http://127.0.0.1:11434/v1",
+        "huihui_ai/qwen3-abliterated:14b",
+        [{"role": "user", "content": "hi"}],
+        0.3,
+        128,
+        extra_params={"think": True},
+    )
+    assert override_body["think"] is True
+
+
+def test_local_ollama_ja_en_model_routing_and_fallback(monkeypatch):
+    from app.core.translation import base as tbase
+
+    # Simulate both target models installed locally
+    monkeypatch.setattr(
+        tbase,
+        "_get_installed_ollama_models",
+        lambda _ep: {"sakura-14b-qwen3:latest", "huihui_ai/qwen3-abliterated:14b"},
+    )
+    ja_blks = [TranslationBlock(id="1", original_text="こんにちは、あやかちゃん！")]
+    en_blks = [TranslationBlock(id="1", original_text="WHAT THE HELL DO YOU MEAN?!")]
+
+    assert tbase.resolve_local_ollama_model("any-model", "japan", ja_blks, "http://127.0.0.1:11434/v1") == "sakura-14b-qwen3"
+    assert tbase.resolve_local_ollama_model("any-model", "en", en_blks, "http://127.0.0.1:11434/v1") == "huihui_ai/qwen3-abliterated:14b"
+    assert tbase.resolve_local_ollama_model("any-model", "auto", ja_blks, "http://127.0.0.1:11434/v1") == "sakura-14b-qwen3"
+    assert tbase.resolve_local_ollama_model("any-model", "auto", en_blks, "http://127.0.0.1:11434/v1") == "huihui_ai/qwen3-abliterated:14b"
+
+    # If target model is not installed locally, fall back gracefully to configured installed model
+    monkeypatch.setattr(tbase, "_get_installed_ollama_models", lambda _ep: {"qwen2.5:7b"})
+    assert tbase.resolve_local_ollama_model("qwen2.5:7b", "japan", ja_blks, "http://127.0.0.1:11434/v1") == "qwen2.5:7b"
+
+
+def test_local_ollama_provider_routes_ja_to_sakura_and_en_to_qwen3_fansub(monkeypatch):
+    from types import SimpleNamespace
+    from app.core.config import LOCAL_FANSUB_SYSTEM_PROMPT
+    from app.core.translation import base as tbase
+    from app.core.translation import openai_provider as oai_mod
+
+    monkeypatch.setattr(
+        tbase,
+        "_get_installed_ollama_models",
+        lambda _ep: {"sakura-14b-qwen3:latest", "huihui_ai/qwen3-abliterated:14b"},
+    )
+
+    captured = []
+
+    def fake_http(**kwargs):
+        payload = kwargs["json_payload"]
+        captured.append((kwargs["url"], payload))
+        if payload["model"] == "sakura-14b-qwen3":
+            # First call with 2 blocks simulates a 1-line merge -> triggers binary split recovery!
+            user_txt = payload["messages"][1]["content"]
+            src_lines = [ln for ln in user_txt.split("：\n", 1)[1].splitlines() if ln.strip()]
+            if len(src_lines) == 2:
+                return SimpleNamespace(json=lambda: {"message": {"content": "合并成了一行"}})
+            return SimpleNamespace(json=lambda: {"message": {"content": f"樱译:{src_lines[0]}"}})
+        return SimpleNamespace(json=lambda: {"message": {"content": '{"1":"你搞什么鬼！？"}'}})
+
+    monkeypatch.setattr(oai_mod, "execute_http_request_with_retry", fake_http)
+
+    prov = oai_mod.OpenAIProvider(
+        ProviderConfig(
+            provider_name="openai",
+            api_key="ollama",
+            model="eriktonon/qwen3.8-uncensored:9b",
+            endpoint="http://127.0.0.1:11434/v1",
+        )
+    )
+
+    # 1. Japanese blocks -> sakura-14b-qwen3 + Sakura line protocol + think=False + mismatch binary split
+    ja_out = prov.translate_text_blocks(
+        [
+            TranslationBlock(id="j1", original_text="おはよう"),
+            TranslationBlock(id="j2", original_text="ありがとう"),
+        ],
+        source_lang="japan",
+        target_lang="简体中文",
+    )
+    assert [b.translated_text for b in ja_out] == ["樱译:おはよう", "樱译:ありがとう"]
+    assert captured[0][0] == "http://127.0.0.1:11434/api/chat"
+    assert captured[0][1]["model"] == "sakura-14b-qwen3"
+    assert captured[0][1]["think"] is False
+    assert "轻小说翻译模型" in captured[0][1]["messages"][0]["content"]
+
+    # 2. English blocks -> huihui_ai/qwen3-abliterated:14b + LOCAL_FANSUB_SYSTEM_PROMPT + think=False
+    captured.clear()
+    en_out = prov.translate_text_blocks(
+        [TranslationBlock(id="e1", original_text="What are you doing!?")],
+        source_lang="en",
+        target_lang="简体中文",
+    )
+    assert en_out[0].translated_text == "你搞什么鬼！？"
+    assert len(captured) == 1
+    assert captured[0][1]["model"] == "huihui_ai/qwen3-abliterated:14b"
+    assert captured[0][1]["think"] is False
+    assert LOCAL_FANSUB_SYSTEM_PROMPT in captured[0][1]["messages"][0]["content"]
 
 
 def test_translate_pages_batches_consecutive_pages_and_repairs_dropped_block():
