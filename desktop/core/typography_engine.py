@@ -49,6 +49,10 @@ FONT_NAME_MAP = {
 class TypographyEngine:
     def __init__(self):
         self._font_cache = {}
+        from app.core.typography.line_breaker import LineBreaker
+        from app.core.typography.engine import TypographyEngine as CoreTypographyEngine
+        self._line_breaker = LineBreaker()
+        self._core_typo = CoreTypographyEngine()
 
     def _get_font(self, font_family: str, size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
         cache_key = (font_family, size, bold)
@@ -200,7 +204,8 @@ class TypographyEngine:
 
             raw_line_colors = block.get("line_colors") or []
             for li, line in enumerate(lines):
-                bbox = draw.textbbox((0, 0), line, font=font)
+                clean_line = line.replace("\ufe0f", "").replace("\ufe0e", "")
+                bbox = draw.textbbox((0, 0), clean_line, font=font)
                 lw = bbox[2] - bbox[0]
                 lh = bbox[3] - bbox[1]
                 cur_x = xmin + (box_w - lw) / 2.0
@@ -214,10 +219,38 @@ class TypographyEngine:
                         l_lum = 0.299 * line_rgb[0] + 0.587 * line_rgb[1] + 0.114 * line_rgb[2]
                         line_stroke_rgb = (255, 255, 255) if l_lum < 128 else (0, 0, 0)
 
-                if line_stroke_rgb and calc_stroke_w > 0:
+                has_missing = any(not self._core_typo._font_has_char(font_family, ch) for ch in clean_line)
+                if has_missing:
+                    runs = []
+                    for ch in clean_line:
+                        ch_font, _ = self._core_typo.resolve_char_font(font_family, ch, font_size, primary_font=font)
+                        if runs and runs[-1][1] is ch_font:
+                            runs[-1] = (runs[-1][0] + ch, ch_font)
+                        else:
+                            runs.append((ch, ch_font))
+                    run_x = cur_x
+                    for seg, seg_font in runs:
+                        if line_stroke_rgb and calc_stroke_w > 0:
+                            draw.text(
+                                (run_x, cur_y), seg, font=seg_font,
+                                fill=(line_rgb[0], line_rgb[1], line_rgb[2], 255),
+                                stroke_width=calc_stroke_w,
+                                stroke_fill=(line_stroke_rgb[0], line_stroke_rgb[1], line_stroke_rgb[2], 255),
+                            )
+                        else:
+                            draw.text(
+                                (run_x, cur_y), seg, font=seg_font,
+                                fill=(line_rgb[0], line_rgb[1], line_rgb[2], 255),
+                            )
+                        try:
+                            run_x += float(seg_font.getlength(seg))
+                        except Exception:
+                            sb = draw.textbbox((0, 0), seg, font=seg_font)
+                            run_x += float(sb[2] - sb[0])
+                elif line_stroke_rgb and calc_stroke_w > 0:
                     draw.text(
                         (cur_x, cur_y),
-                        line,
+                        clean_line,
                         font=font,
                         fill=(line_rgb[0], line_rgb[1], line_rgb[2], 255),
                         stroke_width=calc_stroke_w,
@@ -226,7 +259,7 @@ class TypographyEngine:
                 else:
                     draw.text(
                         (cur_x, cur_y),
-                        line,
+                        clean_line,
                         font=font,
                         fill=(line_rgb[0], line_rgb[1], line_rgb[2], 255)
                     )
@@ -291,23 +324,14 @@ class TypographyEngine:
 
     def _wrap_text(self, text: str, max_w: int, font: ImageFont.FreeTypeFont) -> List[str]:
         dummy_draw = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
-        paragraphs = text.split("\n")
-        all_lines = []
+        font_sz = float(getattr(font, "size", 16))
 
-        for p in paragraphs:
-            if not p:
-                continue
-            cur_line = ""
-            for char in p:
-                test_line = cur_line + char
-                bbox = dummy_draw.textbbox((0, 0), test_line, font=font)
-                w = bbox[2] - bbox[0]
-                if w > max_w and cur_line:
-                    all_lines.append(cur_line)
-                    cur_line = char
-                else:
-                    cur_line = test_line
-            if cur_line:
-                all_lines.append(cur_line)
+        class _DrawMeasurer:
+            def measure_width(self, s: str, _fs: float) -> float:
+                try:
+                    return float(font.getlength(s))
+                except Exception:
+                    bb = dummy_draw.textbbox((0, 0), s, font=font)
+                    return float(bb[2] - bb[0])
 
-        return all_lines or [text]
+        return self._line_breaker.wrap_text(text, float(max_w), font_sz, _DrawMeasurer(), balance=True)

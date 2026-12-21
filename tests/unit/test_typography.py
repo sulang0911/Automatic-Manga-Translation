@@ -628,3 +628,92 @@ def test_calculate_padding_wide_multiline_horizontal_box():
     pad_x, pad_y = AutoFitEngine().calculate_padding(741, 320, bubble_shape="auto")
     assert pad_x <= 14
     assert pad_y <= 14
+
+
+def test_horizontal_kinsoku_consecutive_punctuation_and_atomic_dash_ellipsis():
+    """Consecutive prohibited punctuation like `），` or `”！` must never start a line, nor split `——`/`……`."""
+    eng = TypographyEngine()
+    lb = LineBreaker()
+    meas = PilTextMeasurer(lambda sz: eng.get_font("华康方圆体W7", sz))
+
+    # Exact regression case from colophon paragraph that previously produced `），并非...`
+    txt = "※未经许可，请勿复制、转载、出借、转让或向未成年人提供阅览。本作品纯属虚构（二次元），并非赞美或夸大违反社会规范的性行为。"
+    for w in range(240, 420, 10):
+        lines = lb.wrap_text(txt, float(w), 24.0, meas, balance=True)
+        for ln in lines:
+            assert ln[0] not in GYOTO_KINSOKU, f"Prohibited start at w={w}: {ln!r}"
+            assert ln[-1] not in GYOMATSU_KINSOKU, f"Prohibited end at w={w}: {ln!r}"
+
+    # Em-dash pair `——` and ellipsis pair `……` must stay atomic
+    tokens = LineBreaker.tokenize("真是的——怎么会……！？❤️")
+    assert "——" in tokens
+    assert "……" in tokens
+    assert "！？" in tokens
+
+
+def test_vertical_balanced_columns_avoid_orphan_and_word_splits():
+    """Balanced vertical layout avoids 1-char orphans, keeps Chinese words/names intact, and maps U+301C wave dash."""
+    v = VerticalLayoutEngine()
+
+    # 1. Eliminate 1-char orphan tail ('我帮你脱衣服' | '咯' -> balanced 2 columns)
+    cols1 = v.wrap_vertical_columns("我帮你脱衣服咯", max_height=20.0 * 1.10 * 6.2, font_size=20.0, balance=True)
+    assert len(cols1) == 2
+    assert len(cols1[-1]) >= 3
+
+    # 2. Keep name '爱梨' intact and avoid orphan '啊‼'
+    cols2 = v.wrap_vertical_columns("老师可不是爱梨的跑腿小弟啊！！", max_height=20.0 * 1.10 * 6.2, font_size=20.0, balance=True)
+    col_strs2 = ["".join(c) for c in cols2]
+    assert len(col_strs2) == 3
+    assert any("爱梨" in s for s in col_strs2), f"Name split across columns: {col_strs2}"
+    assert len(col_strs2[-1]) >= 3
+
+    # 3. U+301C Japanese wave dash '〜' must map to vertical wave glyph and never start a column
+    assert VERTICAL_GLYPH_MAP.get("〜") == "︴"
+    cols3 = v.wrap_vertical_columns("好想吃蛋糕呢〜老师♡", max_height=20.0 * 1.10 * 5.2, font_size=20.0, balance=True)
+    for col in cols3:
+        assert col[0] not in ("︴", "〜", "～", "♡")
+
+    # 4. Short Latin word 'Dim' and number '100' stay atomic across column breaks
+    cols4 = v.wrap_vertical_columns("我想去Dim看看", max_height=20.0 * 1.10 * 5.2, font_size=20.0, balance=True)
+    assert any("Dim" in "".join(c) for c in cols4)
+
+
+def test_horizontal_cjk_preserves_colophon_and_paragraph_newlines():
+    from app.core.typography.engine import _should_join_horizontal_cjk_lines
+
+    assert _should_join_horizontal_cjk_lines("发行：ノラネコノタマ\n发行日期：2026年12月31日") is False
+    assert _should_join_horizontal_cjk_lines("——版权页——\n《被讨回钱的梅亚莉酱》") is False
+    assert _should_join_horizontal_cjk_lines("第一句结束了。\n第二句开始。") is False
+    assert _should_join_horizontal_cjk_lines("段落一\n\n段落二") is False
+    assert _should_join_horizontal_cjk_lines("我今天在学校\n遇到了同班同学") is True
+
+
+def test_multi_tier_symbol_and_emoji_font_fallback_and_vertical_rotation():
+    """Emoji/symbols missing from primary + WenKai resolve via system symbol font; vertical wave/ellipsis render cleanly."""
+    eng = TypographyEngine()
+    # Multi-tier fallback resolves symbols & emoji without crashing
+    for sym in ("♡", "♥", "❤", "♪", "💕", "💦", "✨", "😀"):
+        f, _ = eng.resolve_char_font("华康方圆体W7", sym, 28.0)
+        assert f is not None
+
+    # Render both vertical (with 〜, ……, ——, ♡, ❤, 💕) and horizontal (with ❤️, 💦, ✦, \n colophon)
+    bg = np.full((600, 800, 3), 255, dtype=np.uint8)
+    blocks = [
+        TranslationBlock(
+            id="v_sym", xmin=65.0, ymin=5.0, xmax=95.0, ymax=90.0,
+            original_text="好想吃蛋糕呢〜老师♡……❤💕",
+            translated_text="好想吃蛋糕呢〜老师♡……❤💕",
+            direction=TextDirection.VERTICAL.value,
+        ),
+        TranslationBlock(
+            id="h_sym", xmin=5.0, ymin=10.0, xmax=55.0, ymax=55.0,
+            original_text="发行：测试\n内容：❤️💦✨✦♪",
+            translated_text="发行：测试\n内容：❤️💦✨✦♪",
+            direction=TextDirection.HORIZONTAL.value,
+        ),
+    ]
+    out = eng.render_page(bg, blocks, StyleConfig(font_family="华康方圆体W7", font_size_scale=1.0))
+    assert out is not None and out.shape == bg.shape
+    # Both vertical and horizontal regions must contain rendered dark ink pixels
+    assert np.min(out[40:540, 520:760]) < 80
+    assert np.min(out[60:330, 40:440]) < 80

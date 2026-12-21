@@ -114,25 +114,94 @@ def compute_smart_line_spacing(
         return max(1.16, min(float(base_spacing), headroom_ratio * 0.94))
 
 
-class PilTextMeasurer(TextWidthMeasurer):
-    """Measures text width using PIL FreeType font instances."""
-    def __init__(self, font_loader: Callable[[float], ImageFont.FreeTypeFont], is_bold: bool = False):
-        self.font_loader = font_loader
-        self.is_bold = is_bold
+_TERMINAL_LINE_END_CHARS = set("。！？!?…—―─」』”’）)】》〕")
+_METADATA_LINE_RE = re.compile(r'^\s*[※★☆●■◆・\-]|[:：]|——')
 
-    def measure_width(self, text: str, font_size: float) -> float:
-        bold_pad = 0.0
+
+def _should_join_horizontal_cjk_lines(text: str) -> bool:
+    """
+    Returns True only when a horizontal CJK block's newlines appear to be artificial
+    mid-sentence line wraps (no blank-line breaks, no sentence-ending punctuation,
+    and no colophon/metadata separators like '：' or '——').
+    """
+    if "\n" not in text:
+        return False
+    if re.search(r'\n\s*\n', text):
+        return False
+    segs = [s.strip() for s in text.split("\n") if s.strip()]
+    if len(segs) <= 1:
+        return False
+    for s in segs[:-1]:
+        if s[-1] in _TERMINAL_LINE_END_CHARS:
+            return False
+    for s in segs:
+        if _METADATA_LINE_RE.search(s):
+            return False
+    return True
+
+
+def _strip_variation_selectors(text: str) -> str:
+    return text.replace("\ufe0f", "").replace("\ufe0e", "") if text else ""
+
+
+def _measure_font_advance(font: Any, text: str, font_size: float) -> float:
+    """Measures true typographic advance width (preserving spaces/kerning)."""
+    if not text:
+        return 0.0
+    try:
+        return float(font.getlength(text))
+    except Exception:
         try:
-            font = self.font_loader(font_size)
             bbox = font.getbbox(text)
-            return float(bbox[2] - bbox[0]) + (bold_pad * len(text))
+            return float(bbox[2] - bbox[0])
         except Exception:
             w = 0.0
             for ch in text:
                 if re.search(r'[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]', ch):
-                    w += font_size * 1.0 + bold_pad
+                    w += font_size * 1.0
                 else:
-                    w += font_size * 0.55 + bold_pad
+                    w += font_size * 0.55
+            return w
+
+
+class PilTextMeasurer(TextWidthMeasurer):
+    """Measures text width using PIL FreeType font instances with multi-font fallback awareness."""
+    def __init__(
+        self,
+        font_loader: Callable[[float], ImageFont.FreeTypeFont],
+        is_bold: bool = False,
+        char_font_resolver: Optional[Callable[[str, float], Tuple[Any, bool]]] = None,
+    ):
+        self.font_loader = font_loader
+        self.is_bold = is_bold
+        self.char_font_resolver = char_font_resolver
+
+    def measure_width(self, text: str, font_size: float) -> float:
+        clean = _strip_variation_selectors(text)
+        if not clean:
+            return 0.0
+        if self.char_font_resolver is not None:
+            runs: List[Tuple[str, Any]] = []
+            for ch in clean:
+                ch_font, _ = self.char_font_resolver(ch, font_size)
+                if runs and runs[-1][1] is ch_font:
+                    runs[-1] = (runs[-1][0] + ch, ch_font)
+                else:
+                    runs.append((ch, ch_font))
+            if len(runs) > 1:
+                return sum(_measure_font_advance(f, seg, font_size) for seg, f in runs)
+            if runs:
+                return _measure_font_advance(runs[0][1], runs[0][0], font_size)
+        try:
+            font = self.font_loader(font_size)
+            return _measure_font_advance(font, clean, font_size)
+        except Exception:
+            w = 0.0
+            for ch in clean:
+                if re.search(r'[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]', ch):
+                    w += font_size * 1.0
+                else:
+                    w += font_size * 0.55
             return w
 
 
@@ -146,7 +215,8 @@ class TypographyLayoutEvaluator:
         is_bold: bool = False,
         line_spacing: float = 1.30,
         auto_line_spacing: bool = True,
-        speaker_turn_count: int = 0
+        speaker_turn_count: int = 0,
+        char_font_resolver: Optional[Callable[[str, float], Tuple[Any, bool]]] = None,
     ):
         self.font_loader = font_loader
         self.line_breaker = line_breaker
@@ -155,11 +225,16 @@ class TypographyLayoutEvaluator:
         self.line_spacing = line_spacing
         self.auto_line_spacing = auto_line_spacing
         self.speaker_turn_count = speaker_turn_count
+        self.char_font_resolver = char_font_resolver
 
     def evaluate(self, text: str, font_size: float, max_w: float, max_h: float, is_vertical: bool) -> LayoutResult:
-        measurer = PilTextMeasurer(self.font_loader, is_bold=self.is_bold)
+        measurer = PilTextMeasurer(
+            self.font_loader,
+            is_bold=self.is_bold,
+            char_font_resolver=self.char_font_resolver,
+        )
         if is_vertical:
-            raw_cols = self.vertical_layout.wrap_vertical_columns(text, max_h, font_size)
+            raw_cols = self.vertical_layout.wrap_vertical_columns(text, max_h, font_size, balance=False)
             col_width = font_size * self.vertical_layout.column_spacing_ratio
             char_h = font_size * self.vertical_layout.char_spacing_ratio
 
@@ -181,7 +256,7 @@ class TypographyLayoutEvaluator:
                 overflow_y=overflow_y
             )
         else:
-            lines = self.line_breaker.wrap_text(text, max_w, font_size, measurer)
+            lines = self.line_breaker.wrap_text(text, max_w, font_size, measurer, balance=False)
             eff_spacing = compute_smart_line_spacing(
                 len(lines), font_size, max_h,
                 base_spacing=self.line_spacing,
@@ -318,11 +393,16 @@ class TypographyEngine:
         "stkaiti": "STKAITI.TTF",
         "华文细黑": "STXIHEI.TTF",
         "stxihei": "STXIHEI.TTF",
+        "seguisym": "seguisym.ttf",
+        "segoe ui symbol": "seguisym.ttf",
+        "seguiemj": "seguiemj.ttf",
+        "segoe ui emoji": "seguiemj.ttf",
     }
 
     _GLOBAL_FONT_CACHE: Dict[Tuple[Any, ...], Any] = {}
     _GLOBAL_FONT_PATH_CACHE: Dict[str, Optional[str]] = {}
     _GLOBAL_FONT_CMAP_CACHE: Dict[str, Optional[set]] = {}
+    _GLOBAL_FALLBACK_PATHS_CACHE: Optional[List[str]] = None
     _FONT_CACHE_LOCK = threading.Lock()
     _LAST_QR_SIG: Optional[Tuple[Any, ...]] = None
     _LAST_QR_REGIONS: List[Any] = []
@@ -376,12 +456,9 @@ class TypographyEngine:
             TypographyEngine._GLOBAL_FONT_PATH_CACHE[cache_key] = resolved
         return resolved
 
-    def _font_has_char(self, font_family: str, ch: str) -> bool:
-        """Checks whether the resolved primary font contains a glyph for `ch` (cached per font file)."""
-        if not ch or ch.isspace():
-            return True
-        font_path = self.resolve_font_path(font_family)
-        if not font_path:
+    def _font_file_has_char(self, font_path: Optional[str], ch: str) -> bool:
+        """Checks whether `font_path` contains a glyph for `ch` (cached per font file)."""
+        if not ch or ch.isspace() or not font_path:
             return True
         with TypographyEngine._FONT_CACHE_LOCK:
             cmap = TypographyEngine._GLOBAL_FONT_CMAP_CACHE.get(font_path, False)
@@ -406,6 +483,167 @@ class TypographyEngine:
         if cmap is None:
             return True
         return ord(ch) in cmap
+
+    def _font_has_char(self, font_family: str, ch: str) -> bool:
+        """Checks whether the resolved primary font contains a glyph for `ch` (cached per font file)."""
+        if not ch or ch.isspace():
+            return True
+        return self._font_file_has_char(self.resolve_font_path(font_family), ch)
+
+    def _get_fallback_font_paths(self) -> List[str]:
+        """Returns ordered existing fallback font files: CJK cute -> CJK system -> Symbol -> Emoji."""
+        with TypographyEngine._FONT_CACHE_LOCK:
+            if TypographyEngine._GLOBAL_FALLBACK_PATHS_CACHE is not None:
+                return TypographyEngine._GLOBAL_FALLBACK_PATHS_CACHE
+
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+        win_fonts = os.path.join(os.environ.get("WINDIR", "C:\\Windows"), "Fonts")
+        raw_candidates = [
+            os.path.join(repo_root, "assets", "fonts", "LXGWWenKaiLite-Regular.ttf"),
+            os.path.join(os.getcwd(), "assets", "fonts", "LXGWWenKaiLite-Regular.ttf"),
+            os.path.join(win_fonts, "msyh.ttc"),
+            os.path.join(win_fonts, "seguisym.ttf"),
+            os.path.join(win_fonts, "seguiemj.ttf"),
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+            "/usr/share/fonts/truetype/ancient-scripts/Symbola_hint.ttf",
+            "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+        ]
+        found: List[str] = []
+        seen: set = set()
+        for p in raw_candidates:
+            if os.path.exists(p):
+                norm = os.path.normcase(os.path.abspath(p))
+                if norm not in seen:
+                    seen.add(norm)
+                    found.append(p)
+        with TypographyEngine._FONT_CACHE_LOCK:
+            TypographyEngine._GLOBAL_FALLBACK_PATHS_CACHE = found
+        return found
+
+    def _get_font_by_path(self, font_path: str, size: float) -> ImageFont.FreeTypeFont:
+        int_size = max(6, int(round(size)))
+        tid = threading.get_ident()
+        cache_key = (tid, "__path__", os.path.normcase(font_path), int_size)
+        with TypographyEngine._FONT_CACHE_LOCK:
+            cached = self._font_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        try:
+            font = ImageFont.truetype(font_path, int_size)
+        except Exception:
+            font = ImageFont.load_default()
+        with TypographyEngine._FONT_CACHE_LOCK:
+            if len(self._font_cache) >= 256:
+                for k in list(self._font_cache.keys())[:48]:
+                    self._font_cache.pop(k, None)
+            self._font_cache[cache_key] = font
+        return font
+
+    def resolve_char_font(
+        self,
+        font_family: str,
+        ch: str,
+        size: float,
+        primary_font: Optional[Any] = None,
+    ) -> Tuple[Any, bool]:
+        """
+        Resolves the best font containing `ch`, walking primary -> LXGWWenKai -> MSYaHei ->
+        Segoe UI Symbol -> Segoe UI Emoji (and Linux equivalents) to prevent tofu boxes.
+        Returns (font_obj, is_fallback).
+        """
+        base_font = primary_font if primary_font is not None else self.get_font(font_family, size)
+        if not ch or ch.isspace() or self._font_has_char(font_family, ch):
+            return base_font, False
+        primary_path = self.resolve_font_path(font_family)
+        primary_norm = os.path.normcase(os.path.abspath(primary_path)) if primary_path else ""
+        for fb_path in self._get_fallback_font_paths():
+            if os.path.normcase(os.path.abspath(fb_path)) == primary_norm:
+                continue
+            if self._font_file_has_char(fb_path, ch):
+                return self._get_font_by_path(fb_path, size), True
+        return base_font, False
+
+    @staticmethod
+    def _is_heavy_font(font_family: str) -> bool:
+        fl = (font_family or "").lower()
+        return any(tok in fl for tok in ("w7", "w8", "w9", "bold", "heavy", "黑体", "simhei", "得意黑", "smileysans"))
+
+    @staticmethod
+    def _render_rotated_glyph_pil(
+        target_image: Image.Image,
+        char: str,
+        center_x: float,
+        center_y: float,
+        font: Any,
+        fill_rgba: Tuple[int, int, int, int],
+        stroke: Optional[StrokeStyle] = None,
+        shadow: Optional[DropShadowStyle] = None,
+        is_bold: bool = False,
+        angle_cw: float = 90.0,
+    ) -> None:
+        """
+        Renders a single glyph rotated clockwise by `angle_cw` degrees around its visual bbox center
+        (used for native primary-font vertical wave dash '～' and vertical ellipsis '…' / dash '—').
+        """
+        fs = float(getattr(font, "size", 20))
+        sw = int(math.ceil(stroke.width)) if stroke else 0
+        pad = max(8, sw + int(math.ceil(fs * 0.45)))
+        try:
+            bb = font.getbbox(char)
+            gw = max(1, int(math.ceil(bb[2] - bb[0])))
+            gh = max(1, int(math.ceil(bb[3] - bb[1])))
+            off_x = -bb[0]
+            off_y = -bb[1]
+        except Exception:
+            gw = gh = max(1, int(math.ceil(fs)))
+            off_x = off_y = 0.0
+
+        canvas_w = gw + 2 * pad
+        canvas_h = gh + 2 * pad
+        tmp = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+        StrokeRenderer.render_text_pil(
+            target_image=tmp,
+            text=char,
+            x=pad + off_x,
+            y=pad + off_y,
+            font=font,
+            fill_rgba=fill_rgba,
+            stroke=stroke,
+            shadow=None,
+            is_bold=is_bold,
+        )
+        rotated = tmp.rotate(-angle_cw, resample=Image.Resampling.BICUBIC, expand=True)
+        # Paste tightly around the rotated non-transparent pixels centered at (center_x, center_y)
+        nz = rotated.getbbox()
+        if not nz:
+            return
+        cropped = rotated.crop(nz)
+        paste_x = int(round(center_x - cropped.width / 2.0))
+        paste_y = int(round(center_y - cropped.height / 2.0))
+
+        img_w, img_h = target_image.size
+        src_x0 = max(0, -paste_x)
+        src_y0 = max(0, -paste_y)
+        dst_x0 = max(0, paste_x)
+        dst_y0 = max(0, paste_y)
+        dst_x1 = min(img_w, paste_x + cropped.width)
+        dst_y1 = min(img_h, paste_y + cropped.height)
+        if dst_x1 <= dst_x0 or dst_y1 <= dst_y0:
+            return
+        patch = cropped.crop((src_x0, src_y0, src_x0 + (dst_x1 - dst_x0), src_y0 + (dst_y1 - dst_y0)))
+        if shadow and shadow.enabled:
+            sx = int(round(dst_x0 + shadow.offset_x))
+            sy = int(round(dst_y0 + shadow.offset_y))
+            if 0 <= sx < img_w and 0 <= sy < img_h:
+                sh_alpha = patch.split()[3]
+                sh_layer = Image.new("RGBA", patch.size, shadow.color_rgba)
+                sh_layer.putalpha(sh_alpha.point(lambda a: int(a * (shadow.color_rgba[3] / 255.0))))
+                sh_w = min(sh_layer.width, img_w - sx)
+                sh_h = min(sh_layer.height, img_h - sy)
+                if sh_w > 0 and sh_h > 0:
+                    target_image.alpha_composite(sh_layer.crop((0, 0, sh_w, sh_h)), dest=(sx, sy))
+        target_image.alpha_composite(patch, dest=(dst_x0, dst_y0))
 
     def get_font(self, font_family: str, size: float) -> ImageFont.FreeTypeFont:
         int_size = max(6, int(round(size)))
@@ -801,11 +1039,11 @@ class TypographyEngine:
             box_h_eff = H
 
             # Detect multi-speaker dialogue turns (e.g. (Suk) "..." / (Jun) "..." or (锡)「...」 / (俊)「...」)
-            # If the block contains >= 2 speaker turns, preserve '\n' between every speaker turn!
-            # Only join '\n' into a single paragraph when it is a single-speaker speech bubble.
+            # Preserve intentional '\n' for multi-speaker dialogue, distinct paragraphs, and colophon/metadata.
+            # Only join '\n' when lines are artificial mid-sentence wraps on a single horizontal CJK speech bubble.
             formatted_text, speaker_turn_count = format_speaker_dialogue(text, block.original_text or "")
             render_text = formatted_text
-            if not is_vertical and text_is_cjk and speaker_turn_count < 2:
+            if not is_vertical and text_is_cjk and speaker_turn_count < 2 and _should_join_horizontal_cjk_lines(render_text):
                 segs = [s.strip() for s in render_text.split("\n") if s.strip()]
                 if len(segs) > 1:
                     render_text = "".join(segs)
@@ -813,6 +1051,7 @@ class TypographyEngine:
             font_family = block.font_family_override or cfg.font_family
             is_bold = bool(block.font_bold_override if block.font_bold_override is not None else cfg.font_bold)
             font_loader = lambda fs, ff=font_family: self.get_font(ff, fs)
+            char_font_resolver = lambda ch, fs, ff=font_family: self.resolve_char_font(ff, ch, fs)
 
             evaluator = TypographyLayoutEvaluator(
                 font_loader,
@@ -821,7 +1060,8 @@ class TypographyEngine:
                 is_bold=is_bold,
                 line_spacing=cfg.line_spacing,
                 auto_line_spacing=auto_ls,
-                speaker_turn_count=speaker_turn_count
+                speaker_turn_count=speaker_turn_count,
+                char_font_resolver=char_font_resolver,
             )
 
             is_speaker_dialogue = (speaker_turn_count >= 2) or bool(SPEAKER_LINE_RE.match(render_text))
@@ -1065,14 +1305,21 @@ class TypographyEngine:
                 and (len(turns) > 1 or bool(speaker_color_map))
             )
 
+            heavy_primary = self._is_heavy_font(font_family)
+            px, py = self.auto_fit_engine.calculate_padding(draw_box_w, draw_box_h, bubble_shape=eff_bubble_shape)
+            avail_w = max(4.0, draw_box_w - 2 * px)
+            avail_h = max(4.0, draw_box_h - 2 * py)
+
             if is_vertical:
+                # Use the exact same padded available bounds as AutoFitEngine to keep layout parity
                 cols, tot_w, tot_h = self.vertical_layout.compute_layout(
                     text=render_text,
                     font_size=font_size,
-                    box_x=rel_x,
-                    box_y=rel_y,
-                    box_w=draw_box_w,
-                    box_h=draw_box_h
+                    box_x=rel_x + px,
+                    box_y=rel_y + py,
+                    box_w=avail_w,
+                    box_h=avail_h,
+                    balance=True,
                 )
                 col_hex_list: List[str] = []
                 if use_multiline_colors:
@@ -1088,7 +1335,7 @@ class TypographyEngine:
                         )
                     else:
                         for p, p_hex in zip(v_paragraphs, para_hexes):
-                            p_cols = self.vertical_layout.wrap_vertical_columns(p, draw_box_h, font_size)
+                            p_cols = self.vertical_layout.wrap_vertical_columns(p, avail_h, font_size, balance=True)
                             col_hex_list.extend([p_hex] * len(p_cols))
 
                 for col_idx, col in enumerate(cols):
@@ -1097,25 +1344,61 @@ class TypographyEngine:
                     c_fill_rgba = (cr, cg, cb, fill_alpha)
                     c_stroke = stroke if (cr, cg, cb) == (r, g, b) else _make_stroke((cr, cg, cb))
                     for glyph in col.glyphs:
-                        gx = glyph.x + glyph.offset_x - font_size * 0.45
-                        gy = glyph.y + glyph.offset_y - font_size * 0.50
-                        glyph_font = font if self._font_has_char(font_family, glyph.char) else self.get_font("霞鹜文楷", font_size)
+                        gch = glyph.char
+                        cx_g = glyph.x + glyph.offset_x
+                        cy_g = glyph.y + glyph.offset_y
+
+                        # Render vertical wave dash ('︴') and missing vertical ellipsis/dash ('︙'/'︱')
+                        # by rotating the primary font's native horizontal glyph 90 deg CW for true style & weight parity.
+                        rot_src: Optional[str] = None
+                        if gch == "︴":
+                            if self._font_has_char(font_family, "～"):
+                                rot_src = "～"
+                            elif self._font_has_char(font_family, "〜"):
+                                rot_src = "〜"
+                        elif gch == "︙" and not self._font_has_char(font_family, "︙") and self._font_has_char(font_family, "…"):
+                            rot_src = "…"
+                        elif gch == "︱" and not self._font_has_char(font_family, "︱") and self._font_has_char(font_family, "—"):
+                            rot_src = "—"
+
+                        if rot_src is not None:
+                            self._render_rotated_glyph_pil(
+                                target_image=draw_target,
+                                char=rot_src,
+                                center_x=cx_g,
+                                center_y=cy_g,
+                                font=font,
+                                fill_rgba=c_fill_rgba,
+                                stroke=c_stroke,
+                                shadow=shadow,
+                                is_bold=is_bold,
+                                angle_cw=90.0,
+                            )
+                            continue
+
+                        glyph_font, is_fb = self.resolve_char_font(font_family, gch, font_size, primary_font=font)
+                        eff_bold = is_bold or (is_fb and heavy_primary and not gch.isalnum())
+                        try:
+                            bb = glyph_font.getbbox(gch)
+                            gx = cx_g - (bb[0] + bb[2]) / 2.0
+                            gy = cy_g - (bb[1] + bb[3]) / 2.0
+                        except Exception:
+                            gx = cx_g - font_size * 0.45
+                            gy = cy_g - font_size * 0.50
                         StrokeRenderer.render_text_pil(
                             target_image=draw_target,
-                            text=glyph.char,
+                            text=gch,
                             x=gx,
                             y=gy,
                             font=glyph_font,
                             fill_rgba=c_fill_rgba,
                             stroke=c_stroke,
                             shadow=shadow,
-                            is_bold=is_bold
+                            is_bold=eff_bold
                         )
             else:
-                measurer = PilTextMeasurer(font_loader, is_bold=is_bold)
-                px, py = self.auto_fit_engine.calculate_padding(draw_box_w, draw_box_h, bubble_shape=eff_bubble_shape)
-                avail_w = max(4.0, draw_box_w - 2 * px)
-                avail_h = max(4.0, draw_box_h - 2 * py)
+                char_resolver = lambda ch, fs, ff=font_family: self.resolve_char_font(ff, ch, fs)
+                measurer = PilTextMeasurer(font_loader, is_bold=is_bold, char_font_resolver=char_resolver)
 
                 # Resolve per-paragraph / per-line colors when in ORIGINAL color mode without block override
                 paragraphs = [p for p in render_text.split("\n") if p] or [render_text]
@@ -1129,7 +1412,7 @@ class TypographyEngine:
                 line_hex_list: List[str] = []
 
                 for para, para_hex in zip(paragraphs, para_hexes):
-                    for wl in self.line_breaker.wrap_text(para, avail_w, font_size, measurer):
+                    for wl in self.line_breaker.wrap_text(para, avail_w, font_size, measurer, balance=True):
                         lines.append(wl)
                         line_hex_list.append(para_hex)
 
@@ -1154,7 +1437,8 @@ class TypographyEngine:
                 is_left_aligned_dialogue = (speaker_turn_count >= 2) or bool(SPEAKER_LINE_RE.match(render_text))
 
                 for i, line in enumerate(lines):
-                    line_w = measurer.measure_width(line, font_size)
+                    clean_line = _strip_variation_selectors(line)
+                    line_w = measurer.measure_width(clean_line, font_size)
                     if is_left_aligned_dialogue:
                         line_x = rel_x + px
                     else:
@@ -1166,37 +1450,45 @@ class TypographyEngine:
                     l_fill_rgba = (lr, lg, lb, fill_alpha)
                     l_stroke = stroke if (lr, lg, lb) == (r, g, b) else _make_stroke((lr, lg, lb))
 
-                    if any(not self._font_has_char(font_family, ch) for ch in line):
-                        fb_font = self.get_font("霞鹜文楷", font_size)
-                        runs: List[Tuple[str, Any]] = []
-                        for ch in line:
-                            ch_font = font if self._font_has_char(font_family, ch) else fb_font
-                            if runs and runs[-1][1] is ch_font:
-                                runs[-1] = (runs[-1][0] + ch, ch_font)
+                    if any(not self._font_has_char(font_family, ch) for ch in clean_line):
+                        runs: List[Tuple[str, Any, bool, bool]] = []
+                        for ch in clean_line:
+                            ch_font, is_fb = self.resolve_char_font(font_family, ch, font_size, primary_font=font)
+                            eff_bold = is_bold or (is_fb and heavy_primary and not ch.isalnum())
+                            if runs and runs[-1][1] is ch_font and runs[-1][2] == eff_bold and runs[-1][3] == is_fb:
+                                runs[-1] = (runs[-1][0] + ch, ch_font, eff_bold, is_fb)
                             else:
-                                runs.append((ch, ch_font))
+                                runs.append((ch, ch_font, eff_bold, is_fb))
+                        try:
+                            ref_bb = font.getbbox("国")
+                            ref_cy = (ref_bb[1] + ref_bb[3]) / 2.0
+                        except Exception:
+                            ref_cy = font_size * 0.5
                         cur_x = line_x
-                        for seg, seg_font in runs:
+                        for seg, seg_font, seg_bold, seg_is_fb in runs:
+                            seg_y = line_y
+                            if seg_is_fb and seg.strip():
+                                try:
+                                    s_bb = seg_font.getbbox(seg)
+                                    seg_y = line_y + (ref_cy - (s_bb[1] + s_bb[3]) / 2.0)
+                                except Exception:
+                                    pass
                             StrokeRenderer.render_text_pil(
                                 target_image=draw_target,
                                 text=seg,
                                 x=cur_x,
-                                y=line_y,
+                                y=seg_y,
                                 font=seg_font,
                                 fill_rgba=l_fill_rgba,
                                 stroke=l_stroke,
                                 shadow=shadow,
-                                is_bold=is_bold
+                                is_bold=seg_bold
                             )
-                            try:
-                                seg_bb = seg_font.getbbox(seg)
-                                cur_x += float(seg_bb[2] - seg_bb[0])
-                            except Exception:
-                                cur_x += len(seg) * font_size * 0.9
+                            cur_x += _measure_font_advance(seg_font, seg, font_size)
                     else:
                         StrokeRenderer.render_text_pil(
                             target_image=draw_target,
-                            text=line,
+                            text=clean_line,
                             x=line_x,
                             y=line_y,
                             font=font,
