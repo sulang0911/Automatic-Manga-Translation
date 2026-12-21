@@ -65,6 +65,46 @@ class TestMangaOCRRecognizer:
         results = recognizer.recognize_crops(crops)
         assert results == ["セリフ一", "セリフ二"]
 
+    def test_dense_horizontal_multiline_crop_splits_into_lines(self):
+        # Create a 400x200 white image with 5 distinct dark horizontal text bands (simulating afterword)
+        arr = np.full((200, 400), 255, dtype=np.uint8)
+        for idx in range(5):
+            y0 = 15 + idx * 35
+            arr[y0:y0 + 18, 30:360] = 20
+        pil_para = Image.fromarray(arr).convert("RGB")
+        bands = MangaOCRRecognizer._split_dense_horizontal_lines(pil_para)
+        assert bands is not None and len(bands) == 5
+
+        recognizer = MangaOCRRecognizer(force_cpu=True)
+        recognizer._mocr = MagicMock(side_effect=[f"行{i}" for i in range(1, 6)])
+        assert recognizer.recognize_crop(pil_para) == "行1\n行2\n行3\n行4\n行5"
+
+        # Normal 2-line bubble must NOT be split
+        arr2 = np.full((200, 120), 255, dtype=np.uint8)
+        arr2[20:40, 20:100] = 20
+        arr2[60:80, 20:100] = 20
+        assert MangaOCRRecognizer._split_dense_horizontal_lines(Image.fromarray(arr2).convert("RGB")) is None
+
+    def test_ocr_noise_filter_and_en_cjk_sanitization(self):
+        from app.core.pipeline.utils import sanitize_en_ocr_text, classify_spurious_ocr_noise
+
+        assert sanitize_en_ocr_text("AHH,:1T 上海市市理局") == "AHH,:1T"
+        assert sanitize_en_ocr_text("FEEL YOUNG AGAIN.百事局") == "FEEL YOUNG AGAIN."
+        assert sanitize_en_ocr_text("こんにちは世界") == "こんにちは世界"  # pure CJK untouched
+
+        # Margin page number & microscopic speckle dropped
+        assert classify_spurious_ocr_noise("71", 48.0, 92.0, 51.0, 95.0) == "drop"
+        assert classify_spurious_ocr_noise("・", 10.0, 10.0, 11.0, 11.0) == "drop"
+
+        # Oversized textured artwork/SFX box classified as onomatopoeia
+        textured = np.zeros((100, 100, 3), dtype=np.uint8)
+        textured[:, ::2] = 200
+        assert classify_spurious_ocr_noise("・ハイ", 20.0, 30.0, 70.0, 60.0, crop=textured) == "onomatopoeia"
+
+        # Uniform white bubble stays normal dialogue
+        white = np.full((100, 100, 3), 255, dtype=np.uint8)
+        assert classify_spurious_ocr_noise("はい！", 20.0, 30.0, 45.0, 55.0, crop=white) is None
+
 
 class TestDecoupledOCREngine:
     def test_init_manga_ocr_engine(self):

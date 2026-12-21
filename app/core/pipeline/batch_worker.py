@@ -322,9 +322,36 @@ class BatchWorker(QThread):
                                 fail_count += 1
                         _fill_pool()
 
-        batch_pages = max(1, int(llm_cfg.get("batch_pages", self.config.get("translate_batch_pages", 4))))
-        batch_max_blocks = max(1, int(llm_cfg.get("batch_max_blocks", self.config.get("translate_batch_max_blocks", 20))))
-        batch_max_chars = max(100, int(llm_cfg.get("batch_max_chars", self.config.get("translate_batch_max_chars", 600))))
+        from app.core.translation.base import (
+            get_recommended_batch_limits,
+            is_local_ollama_endpoint,
+            unload_local_ollama_model,
+        )
+        raw_batch_pages = max(1, int(llm_cfg.get("batch_pages", self.config.get("translate_batch_pages", 4))))
+        raw_batch_blocks = max(1, int(llm_cfg.get("batch_max_blocks", self.config.get("translate_batch_max_blocks", 20))))
+        raw_batch_chars = max(100, int(llm_cfg.get("batch_max_chars", self.config.get("translate_batch_max_chars", 600))))
+        llm_endpoint = str(llm_cfg.get("endpoint") or self.config.get("custom_endpoint") or "")
+        llm_model = str(llm_cfg.get("model") or self.config.get("model") or "")
+        batch_pages, batch_max_blocks, batch_max_chars = get_recommended_batch_limits(
+            llm_endpoint, llm_model, source_lang, raw_batch_pages, raw_batch_blocks, raw_batch_chars
+        )
+        is_local_ollama = is_local_ollama_endpoint(llm_endpoint)
+        auto_glossary_enabled = bool(self.config.get("auto_glossary", True))
+        auto_glossary_done = False
+
+        def _maybe_unload_local_ollama(force: bool = False) -> None:
+            if not is_local_ollama:
+                return
+            if not force:
+                try:
+                    import torch
+                    if torch.cuda.is_available():
+                        free_bytes, _ = torch.cuda.mem_get_info()
+                        if free_bytes >= int(2.6 * 1024 * 1024 * 1024):
+                            return
+                except Exception:
+                    return
+            unload_local_ollama_model(llm_endpoint)
 
         from app.core.pipeline.utils import (
             extract_onomatopoeia_mode,
@@ -656,6 +683,23 @@ class BatchWorker(QThread):
             trans_entries = [e for e in window if e["needs_translation"]]
             if trans_entries and not self._is_cancelled:
                 mgr = _get_trans_mgr()
+                if auto_glossary_enabled and not auto_glossary_done and total >= 3:
+                    auto_glossary_done = True
+                    try:
+                        scan_pages = [e["blocks"] for e in trans_entries if e.get("blocks")]
+                        # Also pull any already-cached OCR blocks across the chapter for fuller name frequency
+                        for q_item in self.queue_items:
+                            qp = q_item.get("path", "")
+                            if qp and qp not in {e["img_path"] for e in trans_entries}:
+                                c_blks = cache_mgr.load_page_cache(qp, load_images=False).get("blocks")
+                                if c_blks:
+                                    scan_pages.append(c_blks)
+                        if len(scan_pages) >= 2 and hasattr(mgr, "extract_auto_glossary"):
+                            mgr.extract_auto_glossary(
+                                scan_pages, source_lang=source_lang, target_lang=target_lang
+                            )
+                    except Exception:
+                        pass
                 can_batch_pages = (
                     batch_pages > 1
                     and len(trans_entries) > 1
@@ -740,6 +784,10 @@ class BatchWorker(QThread):
                             ent["orig_img"] = None
 
             # 4. Phase C: Per-page Inpaint, Render, Export & Memory Reclamation
+            if is_local_ollama and any(
+                not e.get("failed") and not e["cache_status"].get("erased") for e in window
+            ):
+                _maybe_unload_local_ollama(force=False)
             for ent in window:
                 if self._is_cancelled:
                     ent["orig_img"] = None
@@ -753,6 +801,7 @@ class BatchWorker(QThread):
                     continue
                 _finish_page_render_export(ent)
 
+        _maybe_unload_local_ollama(force=True)
         try:
             cleanup_gpu_memory(trim_ram=True)
         except Exception:

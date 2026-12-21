@@ -108,17 +108,156 @@ def clean_ocr_syntax(text: str) -> str:
     return t
 
 
-def clean_translation_syntax(translated_text: str, original_text: str = "") -> str:
+_TRAD_TO_SIMP_TABLE = str.maketrans(
+    "團戲時樂機殺為獎獲聲莊設請謎這進遊運開間隨題麼體讓說們氣變樣對還點過給裡個嗎會學長輩實戰場隊員愛麗寫動務勝勢區參雙發問喜單圍國圓壞壓報夢奪奮導將專尊層屬歲島師帶幫廣廠應張強彈歸當錄從復微德慘態戶執揚換損據操擔擊敵數整斷無書東條來極業構標權歡步歷殘決沒洩淺淨溫測準滿演漢漫潔潛潤濁激濕濟煩熱燈燒營爛爭牆獨獄獸現產電畫異盡監盤眾睜督確礎禮視禍種稱積穩窮竟筆策簡算管節範築紅納純紙級細終組結絕統絲經綠維網緊線練編緣縫縮縱總繁織續罰罵罷羅義習翻考聽職聯脅脫腦腳腸膠膩臉膿興舉舊艦藝萊蓮獲菜華葉著葛葡董葬蔥葵蒙蒜蒼蓋蔬蕩蕭薩藏藥藤蘇蘋處虛號虧蟲蝕螢蟬蟹蟻術街衛衝襲裝補製複褲襪見規覺覽觀觸計訊討訓託記訛訝訟訣訪許訴診註證評詛詞詢試詩話該詳誇認誕誘語誠誤誰課調談諒論諦諧諫謀諸諾謁謂謄謊謎謗謙講謝謠謹識譜警譯議護譽讀讚豐豬貓貝貞負財貢貧貨販貪貫責貯貴貶買貸費貼貿賀資賈賊賑賓賜賞賠賢賣賤賦質賬賭賴賺賽贈贊贏趙趕趁越趨跡踐車軌軍軒軟較載輔輕輛輝輩輪輯輸轉轍轟辭辦辨辯農迅迎返違連遲達遙遜遞適遭遮遷選遺避邀邁邊邏郵鄰鄭鄉酷酸醉醜醫醬釀釋針釣鈴鐵銀銅銘銷鋪鋁錄錢錦錫錯鍋鍵鍾鎖鎮鏡鐘鑑鑄鑒長門閉閑悶閘鬧聞閥閣閱閹閻闡闊關陰陳陸陽隆隊階際障隱險隻雄雜雞離難雲電霧頭頁頂頃項順須頑顧頓頒頌預領頗頸頻顆題額顏願顛類顯風飄飛飢飯飲飽飾餅養餐餘館馬馳驅駁駐駕駛駝罵驕驗驚髮鬆鬍鬥鬱魅魚魯鮮鯨鳥鳴鴉鴨鴻鵝鶴鷹鹽麥麵點黨鼠齊齒齡龍龜",
+    "团戏时乐机杀为奖获声庄设请谜这进游运开间随题么体让说们气变样对还点过给里个吗会学长辈实战场队员爱丽写动务胜势区参双发问喜单围国圆坏压报梦夺奋导将专尊层属岁岛师带帮广厂应张强弹归当录从复微德惨态户执扬换损据操担击敌数整断无书东条来极业构标权欢步历残决没泄浅净温测准满演汉漫洁潜润浊激湿济烦热灯烧营烂争墙独狱兽现产电画异尽监盘众睁督确础礼视祸种称积稳穷竟笔策简算管节范筑红纳纯纸级细终组结绝统丝经绿维网紧线练编缘缝缩纵总繁织续罚骂罢罗义习翻考听职联胁脱脑脚肠胶腻脸脓兴举旧舰艺莱莲获菜华叶着葛葡董葬葱葵蒙蒜苍盖蔬荡萧萨藏药藤苏苹处虚号亏虫蚀萤蝉蟹蚁术街卫冲袭装补制复裤袜见规觉览观触计讯讨训托记讹讶讼诀访许诉诊注证评诅词询试诗话该详夸认诞诱语诚误谁课调谈谅论谛谐谏谋诸诺谒谓誊谎谜谤谦讲谢谣谨识谱警译议护誉读赞丰猪猫贝贞负财贡贫货贩贪贯责贮贵贬买贷费贴贸贺资贾贼赈宾赐赏赔贤卖贱赋质账赌赖赚赛赠赞赢赵赶趁越趋迹践车轨军轩软较载辅轻辆辉辈轮辑输转辙轰辞办辨辩农迅迎返违连迟达遥逊递适遭遮迁选遗避邀迈边逻邮邻郑乡酷酸醉丑医酱酿释针钓铃铁银铜铭销铺铝录钱锦锡错锅键钟锁镇镜钟鉴铸鉴长门闭闲闷闸闹闻阀阁阅阉阎阐阔关阴陈陆阳隆队阶际障隐险只雄杂鸡离难云电雾头页顶顷项顺须顽顾顿颁颂预领颇颈频颗题额颜愿颠类显风飘飞饥饭饮饱饰饼养餐余馆马驰驱驳驻驾驶驼骂骄验惊发松胡斗郁魅鱼鲁鲜鲸鸟鸣鸦鸭鸿鹅鹤鹰盐麦面点党鼠齐齿龄龙龟",
+)
+_RE_THINK_BLOCK = re.compile(r'<(?:think|thought|reasoning)>[\s\S]*?</(?:think|thought|reasoning)>', re.IGNORECASE)
+_RE_CIRCLED_COMPAT = re.compile(r'[\u3200-\u33ff]+')
+
+
+def normalize_to_simplified_chinese(text: str) -> str:
+    return text.translate(_TRAD_TO_SIMP_TABLE) if text else ""
+
+
+def strip_spurious_outer_quotes(translated_text: str, original_text: str = "") -> str:
+    """Removes LLM-invented outer quotation marks when the source bubble had no quotes."""
+    tr = (translated_text or "").strip()
+    if len(tr) < 2:
+        return tr
+    orig = original_text or ""
+    if any(q in orig for q in ('"', '“', '”', '「', '」', '『', '』')):
+        return tr
+    tr = re.sub(r'[”"]\s*[,，]\s*$', '”', tr)
+    for lq, rq in (("“", "”"), ('"', '"')):
+        if tr.startswith(lq) and tr.endswith(rq):
+            inner = tr[1:-1].strip()
+            if inner and (
+                lq == rq
+                or (inner.count(lq) == inner.count(rq) and (rq not in inner or inner.find(lq) < inner.find(rq)))
+            ):
+                tr = inner
+                break
+    if tr.startswith("“") and "”" not in tr:
+        tr = tr[1:].strip()
+    if tr.endswith("”") and "“" not in tr:
+        tr = tr[:-1].strip()
+    if tr.startswith('"') and tr.count('"') == 1:
+        tr = tr[1:].strip()
+    if tr.endswith('"') and tr.count('"') == 1:
+        tr = tr[:-1].strip()
+    return tr
+
+
+def sanitize_en_ocr_text(text: str) -> str:
     """
-    Cleans up translation post-processing artifacts and preserves line-by-line speaker turns.
+    Strips bogus CJK hallucinations occasionally attached to English manga bubbles by
+    multilingual OCR models (e.g. 'AHH 上海市市理局' or '...FEEL YOUNG AGAIN.百事局')
+    when the text already contains English letters.
+    """
+    t = (text or "").strip()
+    if not t or not re.search(r'[A-Za-z]', t):
+        return t
+    if not re.search(r'[\u4e00-\u9fff]', t):
+        return t
+    cleaned = re.sub(r'[\u4e00-\u9fff]+', ' ', t)
+    cleaned = cleaned.replace("ー", "—")
+    return re.sub(r'[ \t]{2,}', ' ', cleaned).strip()
+
+
+def classify_spurious_ocr_noise(
+    text: str,
+    xmin_pct: float,
+    ymin_pct: float,
+    xmax_pct: float,
+    ymax_pct: float,
+    crop: Optional[np.ndarray] = None,
+) -> Optional[str]:
+    """
+    Detects unmistakable OCR false positives at the shared post-OCR boundary:
+    - Returns 'drop' for margin page numbers (1-3 bare digits at bottom/side edges)
+      and microscopic 1-2 char artwork speckles (<1.5% x <1.5% box).
+    - Returns 'onomatopoeia' for oversized low-density non-uniform boxes (>=5% page area,
+      <=5 chars, not dialogue prose) such as giant hand-drawn SFX or diagram artwork.
+    - Returns None for normal text blocks.
+    """
+    s = (text or "").strip()
+    if not s:
+        return "drop"
+    bw = max(0.0, float(xmax_pct) - float(xmin_pct))
+    bh = max(0.0, float(ymax_pct) - float(ymin_pct))
+    area_pct = (bw * bh) / 100.0
+
+    # 1. Bare 1-3 digit margin page numbers
+    if s.isdigit() and len(s) <= 3 and (ymin_pct >= 90.0 or xmin_pct >= 96.0 or xmax_pct <= 4.0):
+        return "drop"
+
+    # 2. Microscopic artwork speckles (<1.5% width AND <1.5% height) with pure punctuation/noise
+    if bw < 1.5 and bh < 1.5 and len(s) <= 2:
+        if re.fullmatch(r'[・．.,、。«»`~^_\-/:;\\|{}\[\]()<>0-9]+', s):
+            return "drop"
+
+    # 3. Oversized low-density artwork/hand-drawn SFX misdetections (>=5% page area, <=5 chars)
+    compact = re.sub(r'\s+', '', s)
+    if area_pct >= 5.0 and len(compact) <= 5 and not is_likely_dialogue_prose(s):
+        is_uniform_white_bubble = False
+        if crop is not None and crop.size > 0:
+            try:
+                import cv2
+                gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+                hc, wc = gray.shape[:2]
+                if hc >= 6 and wc >= 6:
+                    border = np.concatenate([gray[0, :], gray[-1, :], gray[:, 0], gray[:, -1]])
+                    if float(np.median(border)) >= 225.0 and float(np.std(border)) <= 22.0:
+                        is_uniform_white_bubble = True
+            except Exception:
+                pass
+        if not is_uniform_white_bubble:
+            return "onomatopoeia"
+
+    return None
+
+
+def post_process_translated_text(
+    translated_text: str,
+    original_text: str = "",
+    target_lang: str = "",
+) -> str:
+    """
+    Safe, lossless post-processing for LLM translation outputs: strips leaked reasoning tags,
+    unrequested outer quotes, circled CJK compat junk, and normalizes Traditional->Simplified
+    Chinese when target_lang is Simplified Chinese without touching colons or speaker tags.
     """
     if not translated_text:
         return ""
-    
-    t = translated_text.strip()
+    t = _RE_THINK_BLOCK.sub("", translated_text).strip()
+    if not _RE_CIRCLED_COMPAT.search(original_text or ""):
+        t = _RE_CIRCLED_COMPAT.sub("", t).strip()
+    t = strip_spurious_outer_quotes(t, original_text)
+    tgt_l = (target_lang or "").lower()
+    if tgt_l and any(k in tgt_l for k in ("简", "chs", "zh-cn", "zh_cn", "ch_sim")):
+        t = normalize_to_simplified_chinese(t)
+    t, _ = format_speaker_dialogue(t, original_text)
+    return t.strip()
+
+
+def clean_translation_syntax(
+    translated_text: str,
+    original_text: str = "",
+    target_lang: str = "",
+) -> str:
+    """
+    Cleans up translation post-processing artifacts: strips leaked reasoning tags,
+    unrequested outer quotes, circled CJK compat junk, normalizes Simplified Chinese
+    when requested, and preserves line-by-line speaker turns.
+    """
+    if not translated_text:
+        return ""
+
+    t = post_process_translated_text(translated_text, original_text, target_lang=target_lang)
     t = re.sub(r'[：:]\s*[\u4e00-\u9fa5a-zA-Z]{1,4}\s*$', '', t)
     t = re.sub(r'[：:;；\-_]\s*$', '', t)
-    
+
     if "BF" in t:
         t = re.sub(r'\bBF\b', '男朋友', t)
     if "GF" in t:

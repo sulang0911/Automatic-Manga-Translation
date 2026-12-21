@@ -189,9 +189,15 @@ class TranslationManager:
                 active_blocks.append(b)
 
         def _finalize_blocks(result_blocks: List[TranslationBlock]) -> List[Any]:
+            from app.core.pipeline.utils import post_process_translated_text
             for rb in result_blocks:
                 if is_block_ignored_onomatopoeia(rb, onomatopoeia_mode):
                     rb.translated_text = ""
+                elif rb.translated_text:
+                    rb.translated_text = post_process_translated_text(
+                        rb.translated_text, rb.original_text or "", target_lang=target_lang
+                    )
+            self._record_recent_history(result_blocks)
             return [b.to_dict() for b in result_blocks] if is_dict_input else result_blocks
 
         if not active_blocks and mode != "vision":
@@ -270,38 +276,144 @@ class TranslationManager:
             if progress_callback:
                 progress_callback(100, f"所有 {len(active_blocks)} 个文本气泡翻译完成")
         else:
+            rolling_hist = list(getattr(self._chapter_context, "recent_history", None) or [])
+            page_ctx = TranslationContext(
+                glossary=self._chapter_context.glossary,
+                character_notes=self._chapter_context.character_notes,
+                previous_summary=self._build_rolling_summary(
+                    self._chapter_context.previous_summary, rolling_hist
+                ),
+                reading_direction=self._chapter_context.reading_direction,
+                page_boundaries=None,
+                recent_history=rolling_hist,
+            )
             provider.translate_text_blocks(
                 active_blocks,
                 source_lang=source_lang,
                 target_lang=target_lang,
-                context=self._chapter_context,
+                context=page_ctx,
                 progress_callback=progress_callback
             )
             self._repair_untranslated_blocks(
-                provider, active_blocks, source_lang, target_lang, self._chapter_context
+                provider, active_blocks, source_lang, target_lang, page_ctx
             )
 
         return _finalize_blocks(tb_blocks)
 
+    _ALLOWED_EN_IN_ZH = frozenset({
+        "OK", "NG", "NO", "YES", "OMG", "DIY", "GPS", "SNS", "DVD", "NHK",
+        "LINE", "CLUB", "ANGEL", "MAIL", "PIXIV", "FANZA", "TWITTER", "SOWING",
+        "XBOX", "GAME", "PLAY", "STAGE", "PART", "VOL", "END", "EXTRA", "BONUS",
+        "VIP", "DQN", "SM", "JK", "JS", "JC", "OL", "BL", "GL", "COS", "BGM",
+        "APP", "WEB", "PDF", "PNG", "JPG", "HTTP", "HTTPS", "COM", "NET",
+    })
+    _AUTO_GLOSSARY_EN_STOP = frozenset({
+        "THE", "AND", "YOU", "THAT", "THIS", "WHAT", "WITH", "FOR", "HAVE", "ARE",
+        "NOT", "BUT", "YOUR", "FROM", "JUST", "LIKE", "CAN", "ALL", "WAS", "HER",
+        "SHE", "HIM", "HIS", "OUT", "GET", "ONE", "NOW", "HOW", "TOO", "LET", "WHO",
+        "THEY", "THEM", "THERE", "HERE", "ABOUT", "WOULD", "COULD", "SHOULD", "RIGHT",
+        "KNOW", "THINK", "WANT", "GOING", "REALLY", "MORE", "STILL", "EVEN", "ONLY",
+        "BEEN", "WERE", "INTO", "OVER", "DOWN", "BACK", "GOOD", "WELL", "COME", "LOOK",
+        "MAKE", "TAKE", "TIME", "SEE", "WAY", "FEEL", "MUCH", "VERY", "LITTLE", "WAIT",
+        "STOP", "PLEASE", "SORRY", "THANK", "THANKS", "OKAY", "SURE", "MAYBE", "NEVER",
+        "ALWAYS", "BECAUSE", "BEFORE", "AFTER", "WHILE", "AGAIN", "ALREADY", "MOM",
+        "MOTHER", "FATHER", "SISTER", "BROTHER", "MISTER", "CAPTAIN", "SENSEI", "CLUB",
+        "SCHOOL", "TEAM", "GUYS", "GIRL", "GIRLS", "WOMAN", "BOYS", "TODAY", "TONIGHT",
+        "TOMORROW", "YESTERDAY", "SEX", "CUM", "COCK", "PUSSY", "ASS", "FUCK", "SHIT",
+        "DAMN", "HELL", "HEY", "YEAH", "YES", "NO", "OH", "AH", "UGH", "HUH", "WHAT",
+        "WHY", "WHEN", "WHERE", "AFTERWORD", "END", "PAGE", "CHAPTER", "STAGE",
+    })
+
+    def _record_recent_history(self, blocks: List[TranslationBlock], max_items: int = 4) -> None:
+        """Persists trailing translated dialogue pairs on chapter context for cross-page continuity."""
+        pairs = list(getattr(self._chapter_context, "recent_history", None) or [])
+        for b in blocks:
+            orig = (b.original_text or "").strip()
+            tr = (b.translated_text or "").strip()
+            if orig and tr and tr != orig and not tr.startswith("[翻译错误"):
+                pairs.append((orig, tr))
+        if pairs:
+            self._chapter_context.recent_history = pairs[-max_items:]
+
     @staticmethod
-    def _needs_verbatim_repair(block: TranslationBlock, target_lang: str) -> bool:
-        """Detects blocks dropped or left untranslated in source script after a multi-block call."""
+    def _build_rolling_summary(base_summary: str, recent_history: List[tuple]) -> str:
+        if not recent_history:
+            return base_summary
+        hist_lines = "\n".join(
+            f"- {s} => {d}"
+            for s, d in recent_history[-4:]
+            if (s or "").strip() and (d or "").strip()
+        )
+        if not hist_lines:
+            return base_summary
+        prefix = (base_summary.strip() + "\n") if (base_summary or "").strip() else ""
+        return f"{prefix}Recent preceding dialogue (for pronoun/tone continuity only, do NOT re-translate):\n{hist_lines}"
+
+    @classmethod
+    def _needs_verbatim_repair(
+        cls,
+        block: TranslationBlock,
+        target_lang: str,
+        source_lang: str = "",
+        glossary: Optional[Dict[str, str]] = None,
+    ) -> bool:
+        """
+        Detects blocks that were dropped, left verbatim in source script, or contain
+        partial untranslated source-language leaks / reasoning tags / circled compat junk.
+        """
         orig = (block.original_text or "").strip()
         if not orig:
             return False
         tr = (block.translated_text or "").strip()
         if not tr:
             return True
-        if tr != orig:
-            return False
+
+        # Always repair leaked reasoning tags or circled CJK compatibility hallucinations (U+3200..U+33FF)
+        if "<think>" in tr.lower() or "</think>" in tr.lower():
+            return True
+        if re.search(r'[\u3200-\u33ff]', tr) and not re.search(r'[\u3200-\u33ff]', orig):
+            return True
+
         tgt = (target_lang or "").lower()
         target_is_zh = any(k in tgt for k in ("中", "zh", "ch"))
         if not target_is_zh:
             return False
-        has_kana = any('\u3040' <= c <= '\u309f' or '\u30a0' <= c <= '\u30ff' for c in orig)
-        has_hangul = any('\uac00' <= c <= '\ud7af' for c in orig)
-        latin_words = re.findall(r'[A-Za-z]{2,}', orig)
-        return has_kana or has_hangul or len(latin_words) >= 2
+
+        has_kana_orig = any('\u3040' <= c <= '\u309f' or '\u30a0' <= c <= '\u30ff' for c in orig)
+        has_hangul_orig = any('\uac00' <= c <= '\ud7af' for c in orig)
+        latin_words_orig = re.findall(r'[A-Za-z]{2,}', orig)
+
+        # 1. Exact verbatim copy of source script
+        if tr == orig:
+            return has_kana_orig or has_hangul_orig or len(latin_words_orig) >= 2
+
+        # 2. Mixed-language leak inside Chinese output (strip glossary terms first)
+        cleaned_tr = tr
+        if glossary:
+            for k, v in glossary.items():
+                if v:
+                    cleaned_tr = cleaned_tr.replace(v, "")
+                if k:
+                    cleaned_tr = cleaned_tr.replace(k, "")
+
+        has_zh_tr = bool(re.search(r'[\u4e00-\u9fff]', cleaned_tr))
+
+        # 2a. English word leak inside Chinese translation (e.g. '你的 pussy...', '相当 scandalous')
+        if has_zh_tr and len(latin_words_orig) >= 2:
+            leaked_en = [
+                w for w in re.findall(r'[A-Za-z]{4,}', cleaned_tr)
+                if w.upper() not in cls._ALLOWED_EN_IN_ZH and not w.isupper()
+            ]
+            if leaked_en:
+                return True
+
+        # 2b. Residual kana leak inside Chinese translation (e.g. '几？ヶ时', 'Ｏ！ションｓ！')
+        if has_kana_orig and not ((":" in tr or "：" in tr) and orig in tr):
+            kana_in_tr = re.findall(r'[\u3040-\u309f\u30a0-\u30ff]', cleaned_tr)
+            if len(kana_in_tr) >= 2:
+                return True
+
+        return False
 
     def _repair_untranslated_blocks(
         self,
@@ -311,18 +423,35 @@ class TranslationManager:
         target_lang: str,
         context: Optional[TranslationContext],
     ) -> None:
-        """Runs a single targeted retry ONLY for blocks omitted/left verbatim in a multi-block batch."""
-        if len(blocks) <= 1:
+        """Runs a single targeted retry ONLY for blocks omitted, verbatim, or leaking foreign words/kana."""
+        if not blocks:
             return
-        missed = [b for b in blocks if self._needs_verbatim_repair(b, target_lang)]
-        if not missed or len(missed) == len(blocks):
+        glossary = context.glossary if context else None
+        missed = [
+            b for b in blocks
+            if self._needs_verbatim_repair(b, target_lang, source_lang=source_lang, glossary=glossary)
+        ]
+        if not missed:
             return
+        # For a 1-block solo call, skip retrying empty/verbatim (already tried solo);
+        # only retry solo when a non-empty translation leaked foreign words/kana/tags.
+        if len(blocks) == 1:
+            tr0 = (blocks[0].translated_text or "").strip()
+            orig0 = (blocks[0].original_text or "").strip()
+            if not tr0 or tr0 == orig0:
+                return
+        # If every block in a multi-block batch failed verbatim, avoid doubling full-batch cost
+        if len(blocks) > 1 and len(missed) == len(blocks):
+            return
+        base_summary = context.previous_summary if context else ""
+        retry_hint = "IMPORTANT: Translate ALL words completely into pure Simplified Chinese with ZERO untranslated English words or kana."
         repair_ctx = TranslationContext(
             glossary=context.glossary if context else {},
             character_notes=context.character_notes if context else {},
-            previous_summary=context.previous_summary if context else "",
+            previous_summary=f"{base_summary}\n{retry_hint}".strip() if base_summary else retry_hint,
             reading_direction=context.reading_direction if context else "rtl",
             page_boundaries=None,
+            recent_history=list(context.recent_history) if context else [],
         )
         saved_texts = [b.translated_text for b in missed]
         for b in missed:
@@ -335,10 +464,107 @@ class TranslationManager:
                 context=repair_ctx,
                 progress_callback=None,
             )
+            # Keep previous text if retry returned empty
+            for b, prev in zip(missed, saved_texts):
+                if not (b.translated_text or "").strip():
+                    b.translated_text = prev
         except Exception:
             for b, prev in zip(missed, saved_texts):
                 if not b.translated_text:
                     b.translated_text = prev
+
+    def extract_auto_glossary(
+        self,
+        pages_blocks: List[List[Union[TranslationBlock, Dict[str, Any]]]],
+        source_lang: str = "自动识别",
+        target_lang: str = "简体中文",
+        max_terms: int = 18,
+    ) -> Dict[str, str]:
+        """
+        Scans recurring proper nouns/names across a multi-page manga chapter (honorific stems
+        like Xちゃん/Xさん/Xくん/X-san/X-chan) and resolves consistent canonical translations
+        in a single lightweight LLM call, merging into chapter glossary without overwriting user terms.
+        """
+        from collections import Counter
+        from app.core.pipeline.utils import clean_translation_syntax
+
+        if not pages_blocks:
+            return {}
+        provider = self.get_active_provider()
+        ep_lower = (getattr(provider.config, "endpoint", "") or "").lower()
+        is_local_or_custom = (
+            getattr(provider.config, "provider_name", "") in ("custom", "antigravity")
+            or "127.0.0.1" in ep_lower
+            or "localhost" in ep_lower
+        )
+        if not provider.config.api_key and not is_local_or_custom:
+            return {}
+
+        ja_counts: Counter = Counter()
+        en_counts: Counter = Counter()
+        for blks in pages_blocks:
+            for b in (blks or []):
+                txt = (b.original_text if isinstance(b, TranslationBlock) else (b.get("original_text") or "")).strip()
+                if not txt:
+                    continue
+                # Japanese honorific stems: e.g. 冴木くん, 愛梨ちゃん, 西園寺さん, 佐藤さん, 坊ちゃま
+                for stem, _hon in re.findall(r'([一-龥ぁ-んァ-ヶ]{2,5})(ちゃん|くん|君|さん|様|先生|先輩)', txt):
+                    if stem not in ("お兄", "お姉", "おじ", "おば", "お嬢", "お客", "お母", "お父", "ご主人"):
+                        ja_counts[stem] += 1
+                # English honorific stems: e.g. Hisui-san, Ruri-chan, Goda-sensei
+                for stem, _hon in re.findall(r'\b([A-Za-z]{3,16})-(san|chan|kun|sensei|sama|senpai)\b', txt, re.I):
+                    up = stem.upper()
+                    if up not in self._AUTO_GLOSSARY_EN_STOP:
+                        en_counts[stem.capitalize()] += 1
+                # English Title-Case multi-occurrence proper nouns (not sentence-initial ALL CAPS)
+                for m in re.findall(r'(?<=\s)([A-Z][a-z]{3,15})\b', txt):
+                    if m.upper() not in self._AUTO_GLOSSARY_EN_STOP:
+                        en_counts[m] += 1
+
+        existing = self._chapter_context.glossary or {}
+        candidates: List[str] = []
+        for term, cnt in ja_counts.most_common(max_terms * 2):
+            if cnt >= 2 and term not in existing:
+                candidates.append(term)
+        for term, cnt in en_counts.most_common(max_terms * 2):
+            if cnt >= 2 and term not in existing and term.lower() not in {k.lower() for k in existing}:
+                candidates.append(term)
+        candidates = candidates[:max_terms]
+        if len(candidates) < 2:
+            return {}
+
+        probe_blocks = [
+            TranslationBlock(id=f"gl_{i}", original_text=term)
+            for i, term in enumerate(candidates)
+        ]
+        probe_ctx = TranslationContext(
+            glossary=dict(existing),
+            previous_summary=(
+                "Each item is a recurring manga character name or proper noun. "
+                f"Return ONLY its concise canonical {target_lang} name translation."
+            ),
+            reading_direction=self._chapter_context.reading_direction,
+        )
+        try:
+            translated = provider.translate_text_blocks(
+                probe_blocks,
+                source_lang=source_lang,
+                target_lang=target_lang,
+                context=probe_ctx,
+                progress_callback=None,
+            )
+        except Exception:
+            return {}
+
+        learned: Dict[str, str] = {}
+        for term, blk in zip(candidates, translated):
+            dst = clean_translation_syntax(blk.translated_text or "", term, target_lang=target_lang).strip(" 。，！？!?.,\"'“”「」")
+            if not dst or dst == term or len(dst) > 16 or "\n" in dst or dst.startswith("[翻译错误"):
+                continue
+            if term not in self._chapter_context.glossary:
+                self._chapter_context.glossary[term] = dst
+                learned[term] = dst
+        return learned
 
     def translate_pages(
         self,
@@ -492,12 +718,17 @@ class TranslationManager:
                     merged_active.extend(act)
                     boundaries.append(len(act))
 
+                rolling_hist = list(getattr(self._chapter_context, "recent_history", None) or [])
+                rolling_summary = self._build_rolling_summary(
+                    self._chapter_context.previous_summary, rolling_hist
+                )
                 batch_ctx = TranslationContext(
                     glossary=self._chapter_context.glossary,
                     character_notes=self._chapter_context.character_notes,
-                    previous_summary=self._chapter_context.previous_summary,
+                    previous_summary=rolling_summary,
                     reading_direction=self._chapter_context.reading_direction,
                     page_boundaries=boundaries if len(boundaries) > 1 else None,
+                    recent_history=rolling_hist,
                 )
                 try:
                     provider.translate_text_blocks(
@@ -516,27 +747,46 @@ class TranslationManager:
                     # Safe fallback: isolate per-page if a multi-page request fails
                     for p_idx in group:
                         p_active = page_records[p_idx]["active"]
+                        p_hist = list(getattr(self._chapter_context, "recent_history", None) or [])
+                        p_ctx = TranslationContext(
+                            glossary=self._chapter_context.glossary,
+                            character_notes=self._chapter_context.character_notes,
+                            previous_summary=self._build_rolling_summary(
+                                self._chapter_context.previous_summary, p_hist
+                            ),
+                            reading_direction=self._chapter_context.reading_direction,
+                            page_boundaries=None,
+                            recent_history=p_hist,
+                        )
                         provider.translate_text_blocks(
                             p_active,
                             source_lang=source_lang,
                             target_lang=target_lang,
-                            context=self._chapter_context,
+                            context=p_ctx,
                             progress_callback=None,
                         )
                         self._repair_untranslated_blocks(
-                            provider, p_active, source_lang, target_lang, self._chapter_context
+                            provider, p_active, source_lang, target_lang, p_ctx
                         )
+                        self._record_recent_history(p_active)
+
+                self._record_recent_history(merged_active)
 
                 if progress_callback and total_groups > 1:
                     pct = int(100 * (g_idx + 1) / total_groups)
                     progress_callback(pct, f"已完成多页批处理翻译 ({g_idx + 1}/{total_groups})")
 
+        from app.core.pipeline.utils import post_process_translated_text
         outputs: List[List[Any]] = []
         for rec in page_records:
             tb_blocks = rec["tb_blocks"]
             for rb in tb_blocks:
                 if is_block_ignored_onomatopoeia(rb, onomatopoeia_mode):
                     rb.translated_text = ""
+                elif rb.translated_text:
+                    rb.translated_text = post_process_translated_text(
+                        rb.translated_text, rb.original_text or "", target_lang=target_lang
+                    )
             outputs.append([b.to_dict() for b in tb_blocks] if rec["is_dict"] else tb_blocks)
         return outputs
 

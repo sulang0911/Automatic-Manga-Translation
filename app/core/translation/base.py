@@ -4,7 +4,7 @@ Abstract base class, exceptions, and data contracts for LLM translation provider
 """
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import List, Dict, Any, Optional, Callable
+from typing import List, Dict, Any, Optional, Callable, Tuple
 from app.core.models import TranslationBlock, collapse_ocr_repetitions, BlockType
 
 
@@ -16,6 +16,7 @@ class TranslationContext:
     previous_summary: str = ""
     reading_direction: str = "rtl"  # "rtl" for manga, "ltr" for webtoons
     page_boundaries: Optional[List[int]] = None  # Block counts per page when batching multiple pages
+    recent_history: List[Tuple[str, str]] = field(default_factory=list)  # Trailing (src, dst) dialogue pairs
 
 
 _REASONING_MODEL_MARKERS = ("reasoner", "deepseek-r1", "-r1", ":r1", "thinking", "qwq", "o1-", "o3-", "o4-")
@@ -120,7 +121,10 @@ def build_sakura_messages(
     blocks: List[TranslationBlock],
     context: Optional[TranslationContext] = None,
 ) -> List[Dict[str, str]]:
-    """Builds official SakuraLLM line-by-line prompt (with optional GPT glossary)."""
+    """
+    Builds official SakuraLLM line-by-line prompt (with optional GPT glossary and
+    compact multi-turn recent history for cross-page pronoun/tone continuity).
+    """
     import re
     lines = [re.sub(r'\s+', ' ', collapse_ocr_repetitions((b.original_text or "").strip())) for b in blocks]
     src_body = "\n".join(lines)
@@ -134,10 +138,24 @@ def build_sakura_messages(
         )
     else:
         user_msg = f"将下面的日文文本翻译成中文：\n{src_body}"
-    return [
-        {"role": "system", "content": SAKURA_SYSTEM_PROMPT},
-        {"role": "user", "content": user_msg},
-    ]
+
+    messages: List[Dict[str, str]] = [{"role": "system", "content": SAKURA_SYSTEM_PROMPT}]
+    if context and context.recent_history:
+        hist_pairs = [
+            (
+                re.sub(r'\s+', ' ', collapse_ocr_repetitions((s or "").strip())),
+                re.sub(r'\s+', ' ', (d or "").strip()),
+            )
+            for s, d in context.recent_history[-4:]
+            if (s or "").strip() and (d or "").strip()
+        ]
+        if hist_pairs:
+            prev_src = "\n".join(s for s, _ in hist_pairs)
+            prev_dst = "\n".join(d for _, d in hist_pairs)
+            messages.append({"role": "user", "content": f"将下面的日文文本翻译成中文：\n{prev_src}"})
+            messages.append({"role": "assistant", "content": prev_dst})
+    messages.append({"role": "user", "content": user_msg})
+    return messages
 
 
 def parse_sakura_line_response(raw_text: str) -> List[str]:
@@ -232,6 +250,69 @@ def estimate_compact_max_tokens(blocks: List[TranslationBlock], model: str = "")
 def is_local_ollama_endpoint(endpoint: str) -> bool:
     ep = (endpoint or "").strip().lower()
     return ("127.0.0.1:11434" in ep) or ("localhost:11434" in ep)
+
+
+def get_recommended_batch_limits(
+    endpoint: str,
+    model: str,
+    source_lang: str,
+    default_pages: int = 4,
+    default_blocks: int = 20,
+    default_chars: int = 600,
+) -> Tuple[int, int, int]:
+    """
+    Tunes multi-page batch window limits for local Ollama specialist models to keep
+    Sakura line-alignment crisp and Qwen3-14B JSON fast without extra binary splits.
+    """
+    if not is_local_ollama_endpoint(endpoint):
+        return default_pages, default_blocks, default_chars
+    eff_model = resolve_local_ollama_model(model, source_lang, blocks=None, endpoint=endpoint)
+    if is_sakura_model(eff_model):
+        return min(default_pages, 2), min(default_blocks, 18), min(default_chars, 500)
+    if is_qwen3_model(eff_model):
+        return min(default_pages, 3), min(default_blocks, 18), min(default_chars, 550)
+    return default_pages, default_blocks, default_chars
+
+
+def unload_local_ollama_model(endpoint: str, model: str = "") -> bool:
+    """
+    Sends a lightweight `keep_alive: 0` unload request to local Ollama so VRAM is cleanly
+    reclaimed before GPU-heavy inpainting/OCR stages or at batch completion.
+    """
+    if not is_local_ollama_endpoint(endpoint):
+        return False
+    base = _ollama_base_url(endpoint)
+    if not base:
+        return False
+    try:
+        import requests
+        targets: List[str] = [model.strip()] if (model or "").strip() else []
+        if not targets:
+            try:
+                ps_resp = requests.get(f"{base}/api/ps", timeout=0.8, proxies={"http": None, "https": None})
+                if ps_resp.status_code == 200:
+                    for item in ps_resp.json().get("models", []):
+                        mname = str(item.get("name") or item.get("model") or "").strip()
+                        if mname:
+                            targets.append(mname)
+            except Exception:
+                pass
+        unloaded_any = False
+        for mname in targets:
+            try:
+                r = requests.post(
+                    f"{base}/api/generate",
+                    json={"model": mname, "keep_alive": 0},
+                    timeout=5.0,
+                    proxies={"http": None, "https": None},
+                )
+                if r.status_code == 200:
+                    unloaded_any = True
+            except Exception:
+                continue
+        return unloaded_any
+    except Exception:
+        return False
 
 
 def build_local_ollama_chat_request(

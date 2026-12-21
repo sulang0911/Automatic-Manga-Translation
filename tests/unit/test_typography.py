@@ -717,3 +717,27 @@ def test_multi_tier_symbol_and_emoji_font_fallback_and_vertical_rotation():
     # Both vertical and horizontal regions must contain rendered dark ink pixels
     assert np.min(out[40:540, 520:760]) < 80
     assert np.min(out[60:330, 40:440]) < 80
+
+
+def test_expand_blocks_into_enclosed_white_bubble_and_skip_blank_canvas():
+    import cv2
+    eng = TypographyEngine()
+
+    # 1. All-white synthetic canvas (>18% white area) must NOT expand
+    blank = np.full((600, 600, 3), 255, dtype=np.uint8)
+    blk = TranslationBlock(id="b1", xmin=40.0, ymin=40.0, xmax=55.0, ymax=60.0, translated_text="测试")
+    assert eng.expand_blocks_into_bubble_interior(blank, [blk]) == {}
+
+    # 2. Enclosed black-bordered white oval bubble on dark page MUST safely expand into interior
+    page = np.full((800, 600, 3), 80, dtype=np.uint8)
+    cv2.ellipse(page, (300, 400), (110, 160), 0, 0, 360, (255, 255, 255), -1)
+    cv2.ellipse(page, (300, 400), (110, 160), 0, 0, 360, (0, 0, 0), 4)
+    # Tight OCR box sitting in the center (x=270..330 -> 45%..55%, y=320..480 -> 40%..60%)
+    tight = TranslationBlock(id="b2", xmin=45.0, ymin=40.0, xmax=55.0, ymax=60.0, translated_text="你好世界")
+    exp = eng.expand_blocks_into_bubble_interior(page, [tight])
+    assert 0 in exp
+    ex, ey, ew, eh = exp[0]
+    assert ew > 60  # Expanded horizontally beyond tight 60px box
+    assert ex >= 190 and (ex + ew) <= 410  # Safely inside bubble borders
+    # Must NOT mutate original block coordinates
+    assert tight.xmin == 45.0 and tight.xmax == 55.0

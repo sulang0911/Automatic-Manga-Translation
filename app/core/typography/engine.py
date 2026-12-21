@@ -859,6 +859,135 @@ class TypographyEngine:
 
         return self.render_page(base_image, model_blocks, cfg, progress_callback=progress_callback)
 
+    @staticmethod
+    def expand_blocks_into_bubble_interior(
+        erased_bgr: np.ndarray,
+        blocks: List[TranslationBlock],
+        max_grow_x: float = 0.75,
+        max_grow_y: float = 0.25,
+    ) -> Dict[int, Tuple[int, int, int, int]]:
+        """
+        Safely expands tight OCR dialogue boxes into the surrounding uniform white speech-bubble
+        interior (via resolution-adaptive connected components) with strict sibling collision
+        avoidance and enclosed-area caps (<=18% of page area, automatically skipping unboxed
+        white paper and all-white synthetic canvases).
+        Returns {block_index: (x, y, w, h)} in full-resolution pixels without mutating input blocks.
+        """
+        expanded: Dict[int, Tuple[int, int, int, int]] = {}
+        if erased_bgr is None or erased_bgr.size == 0 or not blocks:
+            return expanded
+        h_orig, w_orig = erased_bgr.shape[:2]
+        if h_orig < 32 or w_orig < 32:
+            return expanded
+
+        scale = min(1.0, 1600.0 / float(max(h_orig, w_orig)))
+        if scale < 1.0:
+            w = max(1, int(round(w_orig * scale)))
+            h = max(1, int(round(h_orig * scale)))
+            small = cv2.resize(erased_bgr, (w, h), interpolation=cv2.INTER_AREA)
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY) if small.ndim == 3 else small
+            del small
+        else:
+            w, h = w_orig, h_orig
+            gray = cv2.cvtColor(erased_bgr, cv2.COLOR_BGR2GRAY) if erased_bgr.ndim == 3 else erased_bgr
+
+        pad_margin = max(8, int(round(w * 0.011)))
+        px_boxes: List[List[int]] = []
+        for b in blocks:
+            px_boxes.append([
+                int(round(float(b.xmin) / 100.0 * w)),
+                int(round(float(b.ymin) / 100.0 * h)),
+                int(round(float(b.xmax) / 100.0 * w)),
+                int(round(float(b.ymax) / 100.0 * h)),
+            ])
+
+        labels_cache: Dict[int, Any] = {}
+        for i, b in enumerate(blocks):
+            if getattr(b, "type", BlockType.BUBBLE.value) == BlockType.ONOMATOPOEIA.value:
+                continue
+            txt = (b.translated_text or b.original_text or "").strip()
+            if not txt:
+                continue
+            eff_ang = b.get_effective_angle() if hasattr(b, "get_effective_angle") else float(getattr(b, "angle", 0.0) or 0.0)
+            if abs(float(eff_ang or 0.0)) >= 15.0:
+                continue
+            x1, y1, x2, y2 = px_boxes[i]
+            bw, bh = x2 - x1, y2 - y1
+            if bw < 10 or bh < 10:
+                continue
+            roi = gray[max(0, y1):min(h, y2), max(0, x1):min(w, x2)]
+            if roi.size == 0:
+                continue
+            bg_med = float(np.median(roi))
+            bg_std = float(np.std(roi))
+            if bg_med < 215.0 or bg_std > 28.0:
+                continue
+
+            thresh = int(round(max(200.0, bg_med - 24.0) / 4.0) * 4)
+            if thresh not in labels_cache:
+                interior = (gray >= thresh).astype(np.uint8)
+                _, lbls = cv2.connectedComponents(interior, connectivity=4)
+                labels_cache[thresh] = lbls
+            labels = labels_cache[thresh]
+
+            cx = min(w - 1, max(0, (x1 + x2) // 2))
+            cy = min(h - 1, max(0, (y1 + y2) // 2))
+            lbl = int(labels[cy, cx])
+            if lbl == 0:
+                continue
+            comp = (labels == lbl)
+            if int(comp.sum()) > int(0.18 * w * h):
+                continue
+
+            vy1 = min(h - 1, max(0, y1 + int(bh * 0.18)))
+            vy2 = min(h, max(vy1 + 1, y2 - int(bh * 0.18)))
+            col_ok = comp[vy1:vy2, :].all(axis=0)
+
+            nx1 = x1
+            lim_l = max(0, x1 - int(max(bw * max_grow_x, 28)))
+            while nx1 > lim_l and col_ok[nx1 - 1]:
+                nx1 -= 1
+            nx1 = min(x1, nx1 + pad_margin)
+
+            nx2 = x2
+            lim_r = min(w, x2 + int(max(bw * max_grow_x, 28)))
+            while nx2 < lim_r and col_ok[nx2]:
+                nx2 += 1
+            nx2 = max(x2, nx2 - pad_margin)
+
+            hx1 = min(w - 1, max(0, nx1 + int((nx2 - nx1) * 0.18)))
+            hx2 = min(w, max(hx1 + 1, nx2 - int((nx2 - nx1) * 0.18)))
+            row_ok = comp[:, hx1:hx2].all(axis=1)
+
+            ny1 = y1
+            lim_t = max(0, y1 - int(max(bh * max_grow_y, 18)))
+            while ny1 > lim_t and row_ok[ny1 - 1]:
+                ny1 -= 1
+            ny1 = min(y1, ny1 + pad_margin)
+
+            ny2 = y2
+            lim_b = min(h, y2 + int(max(bh * max_grow_y, 18)))
+            while ny2 < lim_b and row_ok[ny2]:
+                ny2 += 1
+            ny2 = max(y2, ny2 - pad_margin)
+
+            for j, (ox1, oy1, ox2, oy2) in enumerate(px_boxes):
+                if j == i:
+                    continue
+                if not (nx2 <= ox1 - 4 or nx1 >= ox2 + 4 or ny2 <= oy1 - 4 or ny1 >= oy2 + 4):
+                    nx1, ny1, nx2, ny2 = x1, y1, x2, y2
+                    break
+
+            if nx1 < x1 or ny1 < y1 or nx2 > x2 or ny2 > y2:
+                px_boxes[i] = [nx1, ny1, nx2, ny2]
+                fx1 = max(0, int(round(nx1 / float(w) * w_orig)))
+                fy1 = max(0, int(round(ny1 / float(h) * h_orig)))
+                fx2 = min(w_orig, int(round(nx2 / float(w) * w_orig)))
+                fy2 = min(h_orig, int(round(ny2 / float(h) * h_orig)))
+                if fx2 > fx1 + 4 and fy2 > fy1 + 4:
+                    expanded[i] = (fx1, fy1, fx2 - fx1, fy2 - fy1)
+        return expanded
+
     def render_page(
         self,
         erased_image: np.ndarray,
@@ -925,8 +1054,14 @@ class TypographyEngine:
         hard_max = max(eff_min, float(getattr(cfg, "max_font_size", 72) or 72))
         auto_ls = getattr(cfg, "auto_line_spacing", True)
 
+        # Safely expand tight dialogue boxes into enclosing white speech-bubble interiors
+        expanded_rects = (
+            self.expand_blocks_into_bubble_interior(erased_image, blocks)
+            if bool(cfg.auto_fit_font_size) else {}
+        )
+
         prepared_items: List[Dict[str, Any]] = []
-        for block in blocks:
+        for blk_idx, block in enumerate(blocks):
             text = block.translated_text or block.original_text
             if not text or not text.strip():
                 continue
@@ -934,7 +1069,10 @@ class TypographyEngine:
             if is_block_ignored_onomatopoeia(block, cfg.onomatopoeia_mode):
                 continue
 
-            x, y, w, h = block.to_pixel_rect(w_img, h_img)
+            if blk_idx in expanded_rects and block.font_size_override is None:
+                x, y, w, h = expanded_rects[blk_idx]
+            else:
+                x, y, w, h = block.to_pixel_rect(w_img, h_img)
             if w <= 4 or h <= 4:
                 continue
 

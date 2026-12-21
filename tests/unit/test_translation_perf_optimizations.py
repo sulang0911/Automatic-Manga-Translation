@@ -460,3 +460,143 @@ def test_translation_prompts_and_max_tokens_collapse_runaway_ocr_repetitions():
     # Collapsed token budget must stay tight (not blown up to 4096 by 1000+ repeated chars)
     max_tok = estimate_compact_max_tokens(runaway_blocks, model="sakura-14b-qwen3")
     assert max_tok is not None and max_tok < 400
+
+
+def test_cross_page_rolling_context_and_sakura_multiturn_history():
+    from app.core.translation.base import build_sakura_messages
+
+    seen_contexts: List[TranslationContext] = []
+
+    class HistorySpyProvider(BaseTranslationProvider):
+        def supports_vision(self):
+            return False
+
+        def translate_text_blocks(self, blocks, source_lang="ja", target_lang="简体中文", context=None, progress_callback=None):
+            seen_contexts.append(context)
+            for b in blocks:
+                b.translated_text = f"中译:{b.original_text}"
+            return blocks
+
+        def translate_vision(self, image_bytes, target_lang="简体中文", source_lang=None, progress_callback=None):
+            return []
+
+        def test_connection(self):
+            return None
+
+    mgr = TranslationManager()
+    TranslationManager.register_provider("mock_hist_prov", HistorySpyProvider)
+    mgr.set_active_provider("mock_hist_prov", ProviderConfig(provider_name="mock_hist_prov", api_key="k"))
+
+    pages = [
+        [TranslationBlock(id="p1", original_text="おはよう")],
+        [TranslationBlock(id="p2", original_text="ありがとう")],
+    ]
+    mgr.translate_pages(pages, source_lang="japan", target_lang="简体中文", max_pages_per_batch=1)
+    assert len(seen_contexts) == 2
+    assert not seen_contexts[0].recent_history
+    assert seen_contexts[1].recent_history == [("おはよう", "中译:おはよう")]
+    assert "おはよう => 中译:おはよう" in seen_contexts[1].previous_summary
+
+    # Sakura message builder must emit a prior user/assistant turn when recent_history is present
+    sakura_msgs = build_sakura_messages([TranslationBlock(id="x", original_text="じゃあね")], seen_contexts[1])
+    assert len(sakura_msgs) == 4
+    assert sakura_msgs[1]["role"] == "user" and "おはよう" in sakura_msgs[1]["content"]
+    assert sakura_msgs[2]["role"] == "assistant" and sakura_msgs[2]["content"] == "中译:おはよう"
+    assert sakura_msgs[3]["role"] == "user" and "じゃあね" in sakura_msgs[3]["content"]
+
+
+def test_quality_leak_repair_and_postprocessing_cleanup():
+    from app.core.pipeline.utils import clean_translation_syntax
+
+    # 1. Mixed EN-in-ZH leak, residual kana leak, think tag, circled compat junk must trigger repair
+    assert TranslationManager._needs_verbatim_repair(
+        TranslationBlock(id="1", original_text="YOUR PUSSY FEELS AMAZING", translated_text="你的 pussy 感觉好棒"),
+        "简体中文",
+    )
+    assert TranslationManager._needs_verbatim_repair(
+        TranslationBlock(id="2", original_text="おまえの番だ", translated_text="轮到你了ション"),
+        "简体中文",
+    )
+    assert TranslationManager._needs_verbatim_repair(
+        TranslationBlock(id="3", original_text="い", translated_text="㊀"),
+        "简体中文",
+    )
+    # Glossary term in English/kana must NOT trigger false repair
+    assert not TranslationManager._needs_verbatim_repair(
+        TranslationBlock(id="4", original_text="SOWING begins now", translated_text="SOWING现在开始了"),
+        "简体中文",
+        glossary={"SOWING": "SOWING"},
+    )
+
+    # 2. clean_translation_syntax strips spurious quotes, circled compat junk, and Traditional Chinese
+    assert clean_translation_syntax("“這真是個好遊戲！”", "What a great game!", target_lang="简体中文") == "这真是个好游戏！"
+    assert clean_translation_syntax("<think>hmm</think>㊀你好", "こんにちは", target_lang="简体中文") == "你好"
+    # Preserves quotes when source actually had quotes
+    assert clean_translation_syntax("“你好”", '"Hello"', target_lang="简体中文") == "“你好”"
+
+
+def test_auto_glossary_extracts_recurring_names_without_overwriting_user_terms():
+    class GlossaryMockProvider(BaseTranslationProvider):
+        def supports_vision(self):
+            return False
+
+        def translate_text_blocks(self, blocks, source_lang="ja", target_lang="简体中文", context=None, progress_callback=None):
+            mapping = {"愛梨": "爱梨", "冴木": "冴木", "Hisui": "翡翠", "Ruri": "琉璃"}
+            for b in blocks:
+                b.translated_text = mapping.get(b.original_text, b.original_text)
+            return blocks
+
+        def translate_vision(self, image_bytes, target_lang="简体中文", source_lang=None, progress_callback=None):
+            return []
+
+        def test_connection(self):
+            return None
+
+    mgr = TranslationManager()
+    TranslationManager.register_provider("mock_gl_prov", GlossaryMockProvider)
+    mgr.set_active_provider("mock_gl_prov", ProviderConfig(provider_name="mock_gl_prov", api_key="k"))
+    mgr.set_glossary({"冴木": "用户自定义冴木"})
+
+    pages = [
+        [
+            TranslationBlock(id="1", original_text="愛梨ちゃんこっち来て"),
+            TranslationBlock(id="2", original_text="冴木くんありがとう"),
+            TranslationBlock(id="3", original_text="Welcome, Hisui-san and Ruri-chan!"),
+        ],
+        [
+            TranslationBlock(id="4", original_text="愛梨ちゃん可愛いね"),
+            TranslationBlock(id="5", original_text="冴木くん待って"),
+            TranslationBlock(id="6", original_text="Thank you, Hisui-san, and you too Ruri-chan."),
+        ],
+    ]
+    learned = mgr.extract_auto_glossary(pages, source_lang="auto", target_lang="简体中文")
+    assert learned.get("愛梨") == "爱梨"
+    assert learned.get("Hisui") == "翡翠"
+    assert learned.get("Ruri") == "琉璃"
+    # User-provided glossary entry must never be overwritten
+    assert mgr._chapter_context.glossary["冴木"] == "用户自定义冴木"
+
+
+def test_local_ollama_recommended_batch_limits_and_unload(monkeypatch):
+    from app.core.translation import base as tbase
+
+    monkeypatch.setattr(
+        tbase,
+        "_get_installed_ollama_models",
+        lambda _ep: {"sakura-14b-qwen3:latest", "huihui_ai/qwen3-abliterated:14b"},
+    )
+    assert tbase.get_recommended_batch_limits("http://127.0.0.1:11434/v1", "any", "japan", 4, 20, 600) == (2, 18, 500)
+    assert tbase.get_recommended_batch_limits("http://127.0.0.1:11434/v1", "any", "en", 4, 20, 600) == (3, 18, 550)
+    assert tbase.get_recommended_batch_limits("https://api.openai.com/v1", "gpt-4o", "japan", 4, 20, 600) == (4, 20, 600)
+
+    posted = []
+    import requests as req_mod
+    from types import SimpleNamespace
+    monkeypatch.setattr(req_mod, "get", lambda *a, **kw: SimpleNamespace(status_code=200, json=lambda: {"models": [{"name": "sakura-14b-qwen3:latest"}]}))
+    def fake_post(url, json=None, **kw):
+        posted.append((url, json))
+        return SimpleNamespace(status_code=200)
+    monkeypatch.setattr(req_mod, "post", fake_post)
+
+    assert tbase.unload_local_ollama_model("http://127.0.0.1:11434/v1") is True
+    assert posted == [("http://127.0.0.1:11434/api/generate", {"model": "sakura-14b-qwen3:latest", "keep_alive": 0})]

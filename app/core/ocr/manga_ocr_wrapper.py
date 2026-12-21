@@ -127,7 +127,11 @@ class MangaOCRRecognizer:
         self._ensure_loaded()
         try:
             grad_ctx = torch.no_grad() if torch is not None else nullcontext()
+            line_crops = self._split_dense_horizontal_lines(pil_img)
             with grad_ctx:
+                if line_crops:
+                    parts = [self._clean_text(self._mocr(lc)) for lc in line_crops]
+                    return "\n".join(p for p in parts if p)
                 text = self._mocr(pil_img)
             return self._clean_text(text)
         except Exception as e:
@@ -135,6 +139,75 @@ class MangaOCRRecognizer:
             return ""
         finally:
             del pil_img
+
+    @staticmethod
+    def _split_dense_horizontal_lines(pil_img: Image.Image) -> Optional[List[Image.Image]]:
+        """
+        Splits dense multi-line horizontal Japanese blocks (e.g. 4+ line afterwords or colophons)
+        into individual padded line crops via horizontal ink projection before Manga-OCR inference.
+        Manga-OCR is trained on short 1-3 line bubbles and degrades badly on 5-10 line paragraphs.
+        Returns None for normal bubbles (vertical, <=3 lines, or non-uniform textured backgrounds).
+        """
+        w, h = pil_img.size
+        if w < 220 or h < 90 or w < h * 1.15:
+            return None
+        try:
+            gray = np.asarray(pil_img.convert("L"), dtype=np.uint8)
+            bg_val = float(np.percentile(gray, 85))
+            if bg_val < 185.0:
+                return None
+            # Dark ink mask relative to bright background
+            ink = gray < min(180.0, bg_val - 45.0)
+            row_ink = ink.mean(axis=1)
+            active = row_ink >= 0.008
+
+            bands: List[Tuple[int, int]] = []
+            in_band = False
+            start = 0
+            for y, flag in enumerate(active):
+                if flag and not in_band:
+                    start = y
+                    in_band = True
+                elif not flag and in_band:
+                    if y - start >= 6:
+                        bands.append((start, y))
+                    in_band = False
+            if in_band and (h - start) >= 6:
+                bands.append((start, h))
+
+            # Merge tiny vertical gaps (<= 3px) belonging to split kana/dakuten strokes
+            merged: List[Tuple[int, int]] = []
+            for y0, y1 in bands:
+                if merged and (y0 - merged[-1][1]) <= 3:
+                    merged[-1] = (merged[-1][0], y1)
+                else:
+                    merged.append((y0, y1))
+
+            # Filter out tiny 1-line noise specks
+            valid = [(y0, y1) for y0, y1 in merged if (y1 - y0) >= 8 and (y1 - y0) <= int(h * 0.35)]
+            if len(valid) < 4:
+                return None
+
+            # Verify line heights look reasonably consistent (printed paragraph lines, not random artwork)
+            heights = [y1 - y0 for y0, y1 in valid]
+            med_h = float(np.median(heights))
+            if med_h < 8.0 or max(heights) > med_h * 3.2:
+                return None
+
+            pad_y = max(4, int(round(med_h * 0.25)))
+            pad_x = max(8, int(round(med_h * 0.40)))
+            out_crops: List[Image.Image] = []
+            for y0, y1 in valid:
+                cy0 = max(0, y0 - pad_y)
+                cy1 = min(h, y1 + pad_y)
+                sub = pil_img.crop((0, cy0, w, cy1))
+                # Pad with bright background so Manga-OCR sees clean line margins
+                padded = Image.new("RGB", (sub.width + 2 * pad_x, sub.height + 2 * pad_y), (255, 255, 255))
+                padded.paste(sub, (pad_x, pad_y))
+                out_crops.append(padded)
+            return out_crops
+        except Exception:
+            return None
 
     def recognize_crops(self, crops_with_angles: List[Tuple[Union[np.ndarray, Image.Image], float]]) -> List[str]:
         """

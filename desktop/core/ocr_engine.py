@@ -1506,12 +1506,32 @@ class OCREngine:
                 detected_line_colors = [detected_text_color]
 
             # Determine type (bubble vs onomatopoeia) using text semantics + aspect ratio & background
-            detected_type = classify_ocr_block_type(
-                crop, str(box.get("text", "") or ""), xmin, ymin, xmax, ymax
+            raw_box_text = str(box.get("text", "") or "")
+            if page_is_english or norm_lang == "en":
+                from app.core.pipeline.utils import sanitize_en_ocr_text
+                raw_box_text = sanitize_en_ocr_text(raw_box_text)
+
+            xmin_pct = round((xmin / w_img) * 100.0, 2)
+            ymin_pct = round((ymin / h_img) * 100.0, 2)
+            xmax_pct = round((xmax / w_img) * 100.0, 2)
+            ymax_pct = round((ymax / h_img) * 100.0, 2)
+
+            from app.core.pipeline.utils import classify_spurious_ocr_noise
+            noise_action = classify_spurious_ocr_noise(
+                raw_box_text, xmin_pct, ymin_pct, xmax_pct, ymax_pct, crop=crop
             )
+            if noise_action == "drop":
+                continue
+
+            if noise_action == "onomatopoeia":
+                detected_type = "onomatopoeia"
+            else:
+                detected_type = classify_ocr_block_type(
+                    crop, raw_box_text, xmin, ymin, xmax, ymax
+                )
             is_bubble = (detected_type == "bubble")
 
-            orig_txt = str(box.get("text", "") or "")
+            orig_txt = raw_box_text
             has_kana = any('\u3040' <= c <= '\u30ff' for c in orig_txt)
             has_hangul = any('\uac00' <= c <= '\ud7af' for c in orig_txt)
             has_hanzi = any('\u4e00' <= c <= '\u9fff' for c in orig_txt)
@@ -1546,12 +1566,12 @@ class OCREngine:
 
             tb = TranslationBlock(
                 id=str(uuid.uuid4())[:8],
-                original_text=box["text"],
+                original_text=raw_box_text,
                 translated_text="",
-                xmin=round((xmin / w_img) * 100.0, 2),
-                ymin=round((ymin / h_img) * 100.0, 2),
-                xmax=round((xmax / w_img) * 100.0, 2),
-                ymax=round((ymax / h_img) * 100.0, 2),
+                xmin=xmin_pct,
+                ymin=ymin_pct,
+                xmax=xmax_pct,
+                ymax=ymax_pct,
                 polygon=box.get("polygon"),
                 bg_color=bg_color,
                 text_color=detected_text_color,
