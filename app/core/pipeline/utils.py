@@ -3,6 +3,7 @@ app/core/pipeline.py
 Core pipeline execution utilities, language routing, domain slang mapping, and translation post-processing.
 Provides unified English language prioritization, syntax artifact cleanup, and comic slang disambiguation.
 """
+import math
 import re
 import logging
 from typing import List, Dict, Any, Optional, Tuple
@@ -163,6 +164,135 @@ def sanitize_en_ocr_text(text: str) -> str:
     cleaned = re.sub(r'[\u4e00-\u9fff]+', ' ', t)
     cleaned = cleaned.replace("ー", "—")
     return re.sub(r'[ \t]{2,}', ' ', cleaned).strip()
+
+
+DEFAULT_MAX_OCR_FONT_SIZE_PCT = 8.0
+
+
+def estimate_block_font_size_pct(
+    xmin_pct: float,
+    ymin_pct: float,
+    xmax_pct: float,
+    ymax_pct: float,
+    text: str = "",
+    line_count: int = 1,
+    direction: str = "auto",
+    lines: Optional[List[Any]] = None,
+    img_w: int = 0,
+    img_h: int = 0,
+) -> float:
+    """
+    Estimates per-character font size as a percentage of the page short edge
+    (page width on portrait manga pages), independent of image resolution.
+    Combines line-pitch, physical area-per-character bound (immune to line_count
+    undercounting on dense paragraphs), and detector line polygon thickness when available.
+    """
+    bw_pct = max(0.01, float(xmax_pct) - float(xmin_pct))
+    bh_pct = max(0.01, float(ymax_pct) - float(ymin_pct))
+    if img_w > 0 and img_h > 0:
+        ref_dim = float(min(img_w, img_h))
+        bw = (bw_pct / 100.0) * float(img_w) / ref_dim * 100.0
+        bh = (bh_pct / 100.0) * float(img_h) / ref_dim * 100.0
+    else:
+        # Standard portrait manga aspect ratio fallback (~1:1.41)
+        bw = bw_pct
+        bh = bh_pct * 1.41
+
+    lc = max(1, int(line_count or 1))
+    compact = re.sub(r'\s+', '', (text or "").strip())
+    n_chars = max(1, len(compact))
+    dir_l = (direction or "auto").strip().lower()
+    is_vert = (dir_l == "vertical") or (dir_l == "auto" and bh > bw * 1.15)
+    is_latin = bool(re.search(r'[A-Za-z]', compact)) and not re.search(
+        r'[\u3040-\u9fff\uac00-\ud7af]', compact
+    )
+
+    if is_vert:
+        line_pitch = bw / lc
+        along_pitch = bh / max(1.0, math.ceil(n_chars / lc) * 0.85)
+    else:
+        line_pitch = bh / lc
+        w_factor = 0.55 if is_latin else 0.85
+        along_pitch = bw / max(1.0, math.ceil(n_chars / lc) * w_factor)
+
+    cell_factor = 0.55 if is_latin else 0.90
+    area_bound = math.sqrt((bw * bh) / max(1.0, n_chars * cell_factor))
+    est = min(line_pitch, along_pitch, area_bound)
+
+    if lines and img_w > 0 and img_h > 0:
+        try:
+            import cv2
+            ref_dim = float(min(img_w, img_h))
+            thicknesses: List[float] = []
+            for ln in lines:
+                pts = np.asarray(ln, dtype=np.float32)
+                if len(pts) >= 3:
+                    (_, _), (s1, s2), _ = cv2.minAreaRect(pts)
+                    thick = min(float(s1), float(s2))
+                    if thick >= 2.0:
+                        thicknesses.append(thick / ref_dim * 100.0)
+            if thicknesses:
+                poly_est = min(float(np.median(thicknesses)), area_bound)
+                est = min(est, poly_est) if len(thicknesses) >= 2 else poly_est
+        except Exception:
+            pass
+
+    return round(max(0.0, float(est)), 2)
+
+
+def extract_max_ocr_font_size_pct(
+    config: Any, default: float = DEFAULT_MAX_OCR_FONT_SIZE_PCT
+) -> float:
+    """Extracts configured oversized-font skip threshold (% of page short-edge; 0 = disabled)."""
+    raw = None
+    if config is not None:
+        if isinstance(config, dict):
+            ocr_cfg = config.get("ocr")
+            if isinstance(ocr_cfg, dict) and ocr_cfg.get("max_font_size_pct") is not None:
+                raw = ocr_cfg.get("max_font_size_pct")
+            elif config.get("max_font_size_pct") is not None:
+                raw = config.get("max_font_size_pct")
+        else:
+            if hasattr(config, "max_font_size_pct"):
+                raw = getattr(config, "max_font_size_pct", None)
+            elif hasattr(config, "ocr"):
+                raw = getattr(config.ocr, "max_font_size_pct", None)
+    try:
+        val = float(default if raw is None else raw)
+        return max(0.0, val)
+    except (TypeError, ValueError):
+        return max(0.0, float(default))
+
+
+def is_block_oversized_font(
+    block: Any,
+    max_font_size_pct: float = DEFAULT_MAX_OCR_FONT_SIZE_PCT,
+    img_w: int = 0,
+    img_h: int = 0,
+) -> bool:
+    """
+    Returns True when a block's estimated character size meets or exceeds max_font_size_pct
+    (% of page short-edge), indicating giant display/title/SFX lettering that should be
+    preserved verbatim (neither translated nor erased). Respects force_erase=True override.
+    """
+    if max_font_size_pct <= 0.0 or block is None:
+        return False
+    if img_w > 0 and img_h > 0 and min(img_w, img_h) < 400:
+        return False
+    if bool(_block_get(block, "force_erase", False)):
+        return False
+    est = estimate_block_font_size_pct(
+        float(_block_get(block, "xmin", 0.0) or 0.0),
+        float(_block_get(block, "ymin", 0.0) or 0.0),
+        float(_block_get(block, "xmax", 0.0) or 0.0),
+        float(_block_get(block, "ymax", 0.0) or 0.0),
+        text=str(_block_get(block, "original_text", "") or ""),
+        line_count=int(_block_get(block, "line_count", 1) or 1),
+        direction=str(_block_get(block, "direction", "auto") or "auto"),
+        img_w=img_w,
+        img_h=img_h,
+    )
+    return est >= float(max_font_size_pct)
 
 
 def classify_spurious_ocr_noise(
@@ -351,6 +481,7 @@ def build_ocr_engine_kwargs(
         "vlm_fallback": vlm_fallback,
         "vlm_conf_threshold": float(ocr_cfg.get("vlm_conf_threshold", cfg.get("ocr_vlm_conf_threshold", 0.72))),
         "vlm_llm_config": vlm_llm_obj,
+        "max_font_size_pct": extract_max_ocr_font_size_pct(cfg),
     }
 
 
@@ -392,12 +523,17 @@ def is_block_ignored_onomatopoeia(block: Any, onomatopoeia_mode: str = "normal")
 def partition_render_blocks(
     blocks: Optional[List[Any]],
     onomatopoeia_mode: str = "normal",
+    max_font_size_pct: float = 0.0,
+    img_w: int = 0,
+    img_h: int = 0,
 ) -> Tuple[List[Any], List[Any]]:
-    """Splits blocks into (active_render_blocks, ignored_onomatopoeia_blocks)."""
+    """Splits blocks into (active_render_blocks, ignored_blocks) for ignored SFX or oversized fonts."""
     active: List[Any] = []
     ignored: List[Any] = []
     for b in (blocks or []):
-        if is_block_ignored_onomatopoeia(b, onomatopoeia_mode):
+        if is_block_ignored_onomatopoeia(b, onomatopoeia_mode) or (
+            max_font_size_pct > 0.0 and is_block_oversized_font(b, max_font_size_pct, img_w=img_w, img_h=img_h)
+        ):
             ignored.append(b)
         else:
             active.append(b)

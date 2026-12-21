@@ -145,6 +145,17 @@ def get_block_pixel_mask(
     return mask
 
 
+def _dilate_disk(mask: np.ndarray, radius: int) -> np.ndarray:
+    """Exact Euclidean disk dilation: uses O(W*H) distanceTransform for large radii to avoid O(W*H*R^2) stalls on 6K pages."""
+    if radius <= 0 or not np.any(mask):
+        return mask
+    if radius <= 12:
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
+        return cv2.dilate(mask, k)
+    dist = cv2.distanceTransform(cv2.bitwise_not(mask), cv2.DIST_L2, 5)
+    return np.where(dist <= float(radius), np.uint8(255), np.uint8(0))
+
+
 def _calc_tight_rem_pad(img_w: int, img_h: int, padding: int) -> int:
     """Compact outer halo margin used for active neighbor protection."""
     return max(padding, 4) + max(4, int(round(max(img_w, img_h) * 0.003)) * 2 + 2)
@@ -175,8 +186,7 @@ def _get_core_and_expanded_inpaint_mask(
         y1 = max(0, int(ys.min()) - pad)
         x2 = min(img_w, int(xs.max()) + pad + 1)
         y2 = min(img_h, int(ys.max()) + pad + 1)
-        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pad + 1, 2 * pad + 1))
-        exp[y1:y2, x1:x2] = cv2.dilate(core[y1:y2, x1:x2], k)
+        exp[y1:y2, x1:x2] = _dilate_disk(core[y1:y2, x1:x2], pad)
         return core, exp
 
     polys, boxes = _extract_block_geometries(block, img_w, img_h)
@@ -225,9 +235,10 @@ def _get_core_and_expanded_inpaint_mask(
             px = pad_major if dx_box >= dy_box else pad_minor
             py = pad_minor if dx_box >= dy_box else pad_major
             k = np.ones((2 * py + 1, 2 * px + 1), dtype=np.uint8)
+            dilated_local = cv2.dilate(local, k)
         else:
-            k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * max_pad + 1, 2 * max_pad + 1))
-        cv2.bitwise_or(exp[py1:py2, px1:px2], cv2.dilate(local, k), dst=exp[py1:py2, px1:px2])
+            dilated_local = _dilate_disk(local, max_pad)
+        cv2.bitwise_or(exp[py1:py2, px1:px2], dilated_local, dst=exp[py1:py2, px1:px2])
 
     return core, exp
 
@@ -346,9 +357,8 @@ def restore_block_pixels(
                 diff_max = diff_roi.max(axis=2) if diff_roi.ndim >= 3 else diff_roi
                 active_roi = np.where((rem_core_dilated[ry1:ry2, rx1:rx2] > 0) & (diff_max > 6), np.uint8(255), np.uint8(0))
                 if np.any(active_roi):
-                    k_act = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rem_pad + 1, 2 * rem_pad + 1))
                     active_halo = np.zeros((h_img, w_img), dtype=np.uint8)
-                    active_halo[ry1:ry2, rx1:rx2] = cv2.dilate(active_roi, k_act)
+                    active_halo[ry1:ry2, rx1:rx2] = _dilate_disk(active_roi, rem_pad)
                     rem_exp_eff = cv2.bitwise_and(rem_exp, active_halo)
                     if np.any(cv2.bitwise_and(del_exp, rem_exp_eff)):
                         dist_del = cv2.distanceTransform(cv2.bitwise_not(del_core), cv2.DIST_L2, 3)

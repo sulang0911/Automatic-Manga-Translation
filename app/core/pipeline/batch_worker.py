@@ -135,6 +135,7 @@ class BatchWorker(QThread):
                 base_bg = safe_cv2_imread(img_path)
             if base_bg is not None:
                 from app.core.pipeline.utils import (
+                    extract_max_ocr_font_size_pct,
                     extract_onomatopoeia_mode,
                     heal_mislabeled_onomatopoeia_blocks,
                     is_block_ignored_onomatopoeia,
@@ -144,7 +145,11 @@ class BatchWorker(QThread):
                 c_blocks = full_c.get("blocks", [])
                 eff_cfg = item.get("style") or full_c.get("page_style") or self.config
                 onoma_mode = extract_onomatopoeia_mode(eff_cfg)
-                render_blocks, ignored_blocks = partition_render_blocks(c_blocks, onoma_mode)
+                max_font_pct = extract_max_ocr_font_size_pct(self.config)
+                bh_bg, bw_bg = base_bg.shape[:2]
+                render_blocks, ignored_blocks = partition_render_blocks(
+                    c_blocks, onoma_mode, max_font_size_pct=max_font_pct, img_w=bw_bg, img_h=bh_bg
+                )
                 orig_for_restore = safe_cv2_imread(img_path) if (ignored_blocks and has_erased_bg) else None
                 render_base = prepare_render_base(base_bg, orig_for_restore, render_blocks, ignored_blocks)
                 rendered_to_export = typo_eng.render_translations(render_base, render_blocks, eff_cfg)
@@ -354,12 +359,15 @@ class BatchWorker(QThread):
             unload_local_ollama_model(llm_endpoint)
 
         from app.core.pipeline.utils import (
+            extract_max_ocr_font_size_pct,
             extract_onomatopoeia_mode,
             heal_mislabeled_onomatopoeia_blocks,
             is_block_ignored_onomatopoeia,
+            is_block_oversized_font,
             partition_render_blocks,
             prepare_render_base,
         )
+        max_font_pct = extract_max_ocr_font_size_pct(self.config)
 
         def _is_fast_cache_done(item_d: Dict[str, Any]) -> bool:
             if self.force_retranslate or self.retranslate_from_cache:
@@ -428,6 +436,9 @@ class BatchWorker(QThread):
             if reuse_ocr:
                 self.sig_batch_progress.emit(idx_p + 1, total, filename_p, 25, "正在读取已识别文本缓存...")
                 blks = heal_mislabeled_onomatopoeia_blocks(cached_blks)
+                if max_font_pct > 0.0 and orig_img is not None:
+                    h_o, w_o = orig_img.shape[:2]
+                    blks = [b for b in blks if not is_block_oversized_font(b, max_font_pct, img_w=w_o, img_h=h_o)]
                 refresh_blocks_text_colors(orig_img, blks)
             else:
                 self.sig_batch_progress.emit(idx_p + 1, total, filename_p, 30, "正在识别文字...")
@@ -515,7 +526,8 @@ class BatchWorker(QThread):
                         bubble_dilation=self.config.get("bubble_dilation", 3),
                         onomatopoeia_dilation=self.config.get("onomatopoeia_dilation", 6),
                         feather_radius=self.config.get("feather_radius", 4),
-                        onomatopoeia_mode=onoma_m
+                        onomatopoeia_mode=onoma_m,
+                        max_font_size_pct=extract_max_ocr_font_size_pct(self.config),
                     )
                     if auto_save:
                         cache_mgr.save_page_cache(img_path_p, erased_img=erased_img, blocks=blks)
@@ -530,7 +542,12 @@ class BatchWorker(QThread):
                 base_bg = erased_img if erased_img is not None else orig_img
                 if base_bg is None:
                     base_bg = safe_cv2_imread(img_path_p)
-                render_blocks, ignored_blocks = partition_render_blocks(blks, onoma_m)
+                bh_bg, bw_bg = base_bg.shape[:2] if base_bg is not None else (0, 0)
+                render_blocks, ignored_blocks = partition_render_blocks(
+                    blks, onoma_m,
+                    max_font_size_pct=extract_max_ocr_font_size_pct(self.config),
+                    img_w=bw_bg, img_h=bh_bg,
+                )
                 if ignored_blocks and orig_img is None:
                     orig_img = safe_cv2_imread(img_path_p)
                 render_base = prepare_render_base(base_bg, orig_img, render_blocks, ignored_blocks)

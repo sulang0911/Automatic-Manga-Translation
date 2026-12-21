@@ -141,6 +141,7 @@ class PipelineWorker(QThread):
                     return
 
             from app.core.pipeline.utils import (
+                extract_max_ocr_font_size_pct,
                 extract_onomatopoeia_mode,
                 heal_mislabeled_onomatopoeia_blocks,
                 is_block_ignored_onomatopoeia,
@@ -148,6 +149,7 @@ class PipelineWorker(QThread):
                 prepare_render_base,
             )
             onoma_mode = extract_onomatopoeia_mode(self.config)
+            max_font_pct = extract_max_ocr_font_size_pct(self.config)
 
             if blocks:
                 if self.mode == "translate_only":
@@ -242,7 +244,8 @@ class PipelineWorker(QThread):
                     feather_radius=self.config.get("feather_radius", 4),
                     progress_callback=inpaint_cb,
                     manual_mask=self.manual_mask,
-                    onomatopoeia_mode=onoma_mode
+                    onomatopoeia_mode=onoma_mode,
+                    max_font_size_pct=max_font_pct,
                 )
                 if auto_save:
                     cache_mgr.save_page_cache(self.image_path, erased_img=erased_img, blocks=blocks)
@@ -265,7 +268,10 @@ class PipelineWorker(QThread):
             self.sig_progress.emit(92, "正在生成高保真排版与字体渲染...")
             typo_eng = TypographyEngine()
             base_bg = erased_img if erased_img is not None else original_img
-            render_blocks, ignored_blocks = partition_render_blocks(blocks, onoma_mode)
+            bh_bg, bw_bg = base_bg.shape[:2] if base_bg is not None else (0, 0)
+            render_blocks, ignored_blocks = partition_render_blocks(
+                blocks, onoma_mode, max_font_size_pct=max_font_pct, img_w=bw_bg, img_h=bh_bg
+            )
             render_base = prepare_render_base(base_bg, original_img, render_blocks, ignored_blocks)
             translated_img = typo_eng.render_translations(render_base, render_blocks, self.config)
             if auto_save:

@@ -163,3 +163,101 @@ class TestPaddleOCREngineWithMangaOCR:
         eng = PaddleOCREngine(lang="japan", force_cpu=True, use_manga_ocr=True)
         assert eng.use_manga_ocr is True
         assert eng.force_cpu is True
+
+
+class TestOversizedFontSkip:
+    def test_estimate_and_skip_oversized_title_while_keeping_dialogue(self):
+        from app.core.config import AppConfig
+        from app.core.pipeline.utils import (
+            build_ocr_engine_kwargs,
+            estimate_block_font_size_pct,
+            is_block_oversized_font,
+            partition_render_blocks,
+        )
+        from desktop.core.inpaint_engine import InpaintEngine
+
+        # Normal dialogue bubble (~2.8% of page width) must be kept
+        normal_blk = {
+            "xmin": 10.0, "ymin": 10.0, "xmax": 16.0, "ymax": 28.0,
+            "original_text": "こんにちは、元気ですか？", "translated_text": "你好，还好吗？",
+            "line_count": 2, "direction": "vertical", "type": "bubble",
+        }
+        assert estimate_block_font_size_pct(
+            10.0, 10.0, 16.0, 28.0, text=normal_blk["original_text"], line_count=2, direction="vertical", img_w=1500, img_h=2100
+        ) < 4.0
+        assert not is_block_oversized_font(normal_blk, 8.0, img_w=1500, img_h=2100)
+
+        # Dense horizontal paragraph (even if line_count=1 undercounted) must NOT be skipped
+        para_blk = {
+            "xmin": 5.0, "ymin": 15.0, "xmax": 60.0, "ymax": 27.0,
+            "original_text": "厳格な家庭で育っており多くの娯楽が制限されているスマホは所持しているがフィルターが掛かっている",
+            "line_count": 1, "direction": "horizontal", "type": "bubble",
+        }
+        assert not is_block_oversized_font(para_blk, 8.0, img_w=1500, img_h=2100)
+
+        # Giant chapter cover title / huge display lettering (~14% of page width) MUST be skipped
+        giant_title = {
+            "xmin": 10.0, "ymin": 10.0, "xmax": 26.0, "ymax": 88.0,
+            "original_text": "とＨさせてくれた話", "translated_text": "",
+            "line_count": 1, "direction": "vertical", "type": "bubble",
+        }
+        assert estimate_block_font_size_pct(
+            10.0, 10.0, 26.0, 88.0, text=giant_title["original_text"], line_count=1, direction="vertical", img_w=1500, img_h=2100
+        ) >= 12.0
+        assert is_block_oversized_font(giant_title, 8.0, img_w=1500, img_h=2100)
+
+        # Disabling threshold (0.0) or setting force_erase=True overrides skip
+        assert not is_block_oversized_font(giant_title, 0.0, img_w=1500, img_h=2100)
+        assert not is_block_oversized_font({**giant_title, "force_erase": True}, 8.0, img_w=1500, img_h=2100)
+
+        # partition_render_blocks separates oversized blocks into ignored list
+        active, ignored = partition_render_blocks([normal_blk, giant_title], "normal", max_font_size_pct=8.0, img_w=1500, img_h=2100)
+        assert active == [normal_blk]
+        assert ignored == [giant_title]
+
+        # Config roundtrip + build_ocr_engine_kwargs propagation
+        cfg = AppConfig().to_dict()
+        assert cfg["ocr"]["max_font_size_pct"] == 8.0
+        kwargs = build_ocr_engine_kwargs(cfg, lang="japan", is_manual=True, source_lang="japan")
+        assert kwargs["max_font_size_pct"] == 8.0
+
+        # InpaintEngine must leave original pixels 100% untouched for skipped oversized blocks
+        canvas = np.full((1000, 700, 3), 240, dtype=np.uint8)
+        canvas[150:450, 100:260] = (10, 20, 200)  # simulated giant red title art
+        inp = InpaintEngine(mode="opencv")
+        erased = inp.inpaint(canvas, [giant_title], max_font_size_pct=8.0)
+        assert np.array_equal(erased, canvas)
+
+        # Full OCREngine.detect_and_recognize integration via AppConfig defaults skips giant title & keeps dialogue
+        eng = OCREngine(**build_ocr_engine_kwargs(cfg, lang="japan", is_manual=True, source_lang="japan"))
+        eng.use_gpu = False
+        eng.enable_ensemble_detection = False
+        eng.enable_ensemble_recognition = False
+        mock_ctd = MagicMock()
+        mock_ctd.detect.return_value = ([
+            {
+                "xmin": 100, "ymin": 100, "xmax": 180, "ymax": 320,
+                "text": "", "conf": 0.95, "angle": 0.0, "line_count": 2,
+                "polygon": [[100, 100], [180, 100], [180, 320], [100, 320]],
+                "lines": [
+                    [[102, 102], [138, 102], [138, 318], [102, 318]],
+                    [[142, 102], [178, 102], [178, 318], [142, 318]],
+                ],
+            },
+            {
+                "xmin": 300, "ymin": 100, "xmax": 520, "ymax": 900,
+                "text": "", "conf": 0.95, "angle": 0.0, "line_count": 1,
+                "polygon": [[300, 100], [520, 100], [520, 900], [300, 900]],
+                "lines": [[[305, 105], [515, 105], [515, 895], [305, 895]]],
+            },
+        ], None)
+        eng._ctd_detector = mock_ctd
+        mock_mocr = MagicMock()
+        mock_mocr.recognize_crop.side_effect = ["おはよう、元気？", "大タイトル"]
+        eng._manga_ocr = mock_mocr
+
+        page = np.full((1400, 1000, 3), 255, dtype=np.uint8)
+        out_blocks = eng.detect_and_recognize(page)
+        assert len(out_blocks) == 1
+        assert out_blocks[0]["original_text"] == "おはよう、元気？"
+        assert 2.0 <= out_blocks[0]["font_size_pct"] < 5.0

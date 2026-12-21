@@ -99,9 +99,12 @@ class BlockOcrTranslateWorker(QThread):
             ocr_lang = source_lang_to_ocr_lang(effective_source)
             is_manual = not is_auto_source_lang(effective_source)
 
-            ocr_eng = OCREngine(**build_ocr_engine_kwargs(
+            ocr_kwargs = build_ocr_engine_kwargs(
                 self.config, lang=ocr_lang, is_manual=is_manual, source_lang=effective_source
-            ))
+            )
+            # Explicit user-drawn box should never be auto-skipped by the oversized-font threshold
+            ocr_kwargs["max_font_size_pct"] = 0.0
+            ocr_eng = OCREngine(**ocr_kwargs)
 
             rec_text, tight_box = self._run_context_ocr(
                 ocr_eng, xmin_px, ymin_px, xmax_px, ymax_px, w_img, h_img

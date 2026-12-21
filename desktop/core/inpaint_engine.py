@@ -119,7 +119,8 @@ class InpaintEngine:
                 feather_radius: int = 4, progress_callback=None,
                 qr_mask: Optional[np.ndarray] = None,
                 manual_mask: Optional[np.ndarray] = None,
-                onomatopoeia_mode: str = "normal", **kwargs) -> np.ndarray:
+                onomatopoeia_mode: str = "normal",
+                max_font_size_pct: float = 0.0, **kwargs) -> np.ndarray:
         if image is None or image.size == 0 or not blocks:
             return image.copy() if image is not None else None
 
@@ -157,6 +158,12 @@ class InpaintEngine:
             # Only skip if explicitly configured to ignore onomatopoeia AND not forced to erase AND has no translation
             if block_type == "onomatopoeia" and onomatopoeia_mode == "ignore" and not erase_override and not has_trans:
                 continue
+
+            # Skip oversized display/title/SFX lettering so original artwork stays intact
+            if max_font_size_pct > 0.0 and not erase_override:
+                from app.core.pipeline.utils import is_block_oversized_font
+                if is_block_oversized_font(block, max_font_size_pct, img_w=w_img, img_h=h_img):
+                    continue
 
             if is_unboxed_text_block(block, erased_img):
                 erased_img, unboxed_mask = erase_unboxed_text_block(

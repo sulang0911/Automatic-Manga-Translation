@@ -368,6 +368,21 @@ class SettingsDialog(QDialog):
         self.recog_onoma_cb.setChecked(getattr(self.config.ocr, "recognize_onomatopoeia", False))
         box_layout.addWidget(self.recog_onoma_cb)
 
+        max_font_row = QHBoxLayout()
+        max_font_lbl = QLabel("跳过超大字体阈值 (占页宽 %, 0=不跳过):")
+        max_font_row.addWidget(max_font_lbl, 1)
+        self.max_font_size_pct_spin = QDoubleSpinBox()
+        self.max_font_size_pct_spin.setRange(0.0, 25.0)
+        self.max_font_size_pct_spin.setSingleStep(0.5)
+        self.max_font_size_pct_spin.setDecimals(1)
+        self.max_font_size_pct_spin.setSuffix(" %")
+        self.max_font_size_pct_spin.setValue(float(getattr(self.config.ocr, "max_font_size_pct", 8.0)))
+        self.max_font_size_pct_spin.setToolTip(
+            "超过该比例的大标题/巨型艺术字/特效字将自动跳过，不翻译也不抹除，避免破坏原画观感（推荐 8.0%，设为 0 关闭）。"
+        )
+        max_font_row.addWidget(self.max_font_size_pct_spin)
+        box_layout.addLayout(max_font_row)
+
         layout.addWidget(box)
 
         # Dual-Model Ensemble & Fusion Settings (sibling QGroupBox to avoid nested box-in-box clipping)
@@ -915,6 +930,7 @@ class SettingsDialog(QDialog):
         self.config.ocr.ensemble_detection = self.ensemble_det_cb.isChecked()
         self.config.ocr.ensemble_recognition = self.ensemble_rec_cb.isChecked()
         self.config.ocr.recognize_onomatopoeia = self.recog_onoma_cb.isChecked()
+        self.config.ocr.max_font_size_pct = round(float(self.max_font_size_pct_spin.value()), 1)
         self.config.ocr.en_recognizer = self.en_rec_combo.currentData() or "ppocr_v6"
         self.config.ocr.zh_recognizer = self.zh_rec_combo.currentData() or "ppocr_v5_server"
         self.config.ocr.ja_recognizer = self.ja_rec_combo.currentData() or "manga_ocr"

@@ -101,6 +101,7 @@ class OCRConfig:
     paddle_ocr_version: str = "PP-OCRv5"  # "PP-OCRv5" | "PP-OCRv3"
     vlm_fallback: bool = False
     vlm_conf_threshold: float = 0.72
+    max_font_size_pct: float = 8.0  # Skip oversized display/title/SFX text >= N% of page short-edge (0 = disabled)
 
 
 @dataclass

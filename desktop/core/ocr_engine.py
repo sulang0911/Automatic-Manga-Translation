@@ -508,6 +508,7 @@ class OCREngine:
         vlm_fallback: bool = False,
         vlm_conf_threshold: float = 0.72,
         vlm_llm_config: Any = None,
+        max_font_size_pct: float = 0.0,
     ):
         self.engine_type = engine_type
         if self.engine_type == "cpu_paddle":
@@ -527,6 +528,7 @@ class OCREngine:
         self.vlm_fallback = bool(vlm_fallback)
         self.vlm_conf_threshold = float(vlm_conf_threshold)
         self.vlm_llm_config = vlm_llm_config
+        self.max_font_size_pct = max(0.0, float(max_font_size_pct))
 
         norm = self.normalize_lang(self.lang)
         if is_manual is not None:
@@ -1564,6 +1566,22 @@ class OCREngine:
                 elif bw_px > bh_px * 1.25 and h_lines >= v_lines:
                     blk_direction = TextDirection.HORIZONTAL.value
 
+            from app.core.pipeline.utils import estimate_block_font_size_pct
+            measured_font_pct = estimate_block_font_size_pct(
+                xmin_pct,
+                ymin_pct,
+                xmax_pct,
+                ymax_pct,
+                text=raw_box_text,
+                line_count=int(box.get("line_count", 1) or 1),
+                direction=blk_direction,
+                lines=blk_lines,
+                img_w=w_img,
+                img_h=h_img,
+            )
+            if self.max_font_size_pct > 0.0 and min(w_img, h_img) >= 400 and measured_font_pct >= self.max_font_size_pct:
+                continue
+
             tb = TranslationBlock(
                 id=str(uuid.uuid4())[:8],
                 original_text=raw_box_text,
@@ -1576,6 +1594,7 @@ class OCREngine:
                 bg_color=bg_color,
                 text_color=detected_text_color,
                 line_colors=detected_line_colors,
+                font_size_pct=measured_font_pct,
                 type="bubble" if is_bubble else "onomatopoeia",
                 direction=blk_direction,
                 confidence=float(box.get("conf", 1.0)),
