@@ -65,9 +65,9 @@ class StrokeRenderer:
 
         if base_stroke_w is not None and base_stroke_w > 0:
             if auto_stroke_width:
-                # Smart adaptive stroke width: scales with font_size up to base_stroke_w (default 3.5px)
-                # so small 11-16px CJK dialogue stays crisp (1.8-2.2px) while larger 24px+ SFX uses full 3.5px
-                max_cap = max(2.0, float(base_stroke_w))
+                # Smart adaptive stroke width: stays crisp (1.6-3.5px) on standard 11-40px dialogue,
+                # and scales proportionally (~8.5% of glyph size) on high-res 4K/6K dramatic lettering.
+                max_cap = max(2.0, float(base_stroke_w), round(font_size * 0.085, 2) if font_size > 40.0 else 0.0)
                 stroke_w = min(max_cap, max(1.6, round(font_size * 0.145, 2)))
             else:
                 stroke_w = float(base_stroke_w)

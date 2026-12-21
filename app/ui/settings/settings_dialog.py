@@ -539,6 +539,26 @@ class SettingsDialog(QDialog):
         row_checks.addStretch()
         box_font_layout.addLayout(row_checks)
 
+        emp_row = QHBoxLayout()
+        emp_row.setSpacing(8)
+        self.typo_auto_emphasis_cb = QCheckBox("情绪冲击自动排版 (呐喊/爆发自动放大换粗字)")
+        self.typo_auto_emphasis_cb.setChecked(getattr(self.config.style, "auto_emphasis_style", True))
+        self.typo_auto_emphasis_cb.setToolTip(
+            "保留原版大字喊叫与惊呼的字号反差，并在高冲击爆发气泡中自动切换为特粗冲击字体并收紧间距。"
+        )
+        emp_row.addWidget(self.typo_auto_emphasis_cb, 1)
+        emp_row.addWidget(QLabel("爆发字体:"))
+        self.typo_emphasis_font_combo = _build_data_combo([
+            ("思源黑体特粗 (推荐)", "思源黑体特粗"),
+            ("微软雅黑粗体", "微软雅黑粗体"),
+            ("华文琥珀", "华文琥珀"),
+            ("得意黑", "得意黑"),
+            ("黑体", "黑体"),
+            ("跟随主字体", "跟随主字体"),
+        ], getattr(self.config.style, "emphasis_font_family", "思源黑体特粗"))
+        emp_row.addWidget(self.typo_emphasis_font_combo)
+        box_font_layout.addLayout(emp_row)
+
         # Font scale
         scale_row = QHBoxLayout()
         scale_row.addWidget(QLabel("字号缩放比例:"))
@@ -952,6 +972,8 @@ class SettingsDialog(QDialog):
         self.config.style.font_bold = self.typo_bold_cb.isChecked()
         self.config.style.font_italic = self.typo_italic_cb.isChecked()
         self.config.style.auto_fit_font_size = self.typo_auto_fit_cb.isChecked()
+        self.config.style.auto_emphasis_style = self.typo_auto_emphasis_cb.isChecked()
+        self.config.style.emphasis_font_family = self.typo_emphasis_font_combo.currentData() or "思源黑体特粗"
         self.config.style.font_size_scale = self.typo_scale_slider.value() / 10.0
         self.config.style.line_spacing = self.typo_spacing_slider.value() / 10.0
         self.config.style.auto_line_spacing = self.typo_auto_spacing_cb.isChecked()

@@ -346,6 +346,52 @@ def _estimate_source_dialogue_size(
     return min(res_cap, raw_est), raw_est, is_anchor
 
 
+_BURST_PUNCT_RE = re.compile(r'(?:！！|！？|？！|!!|\?!|!\?|‼|⁉)')
+
+
+def _detect_block_emphasis_level(
+    orig_txt: str,
+    render_text: str,
+    raw_src_fs: float,
+    page_baseline_1x: float,
+    is_sfx: bool,
+    has_page_baseline: bool,
+) -> int:
+    """
+    Classifies a dialogue block's visual emotional impact level:
+      0 = normal calm dialogue / narration (harmonized to page body baseline)
+      1 = moderate emphasis / excited line (exempt from 1.08x flat cap, keeps enlarged size)
+      2 = high-impact shout / dramatic burst (enlarged size + bold/heavy impact font + tight spacing)
+    """
+    if is_sfx:
+        return 0
+    combined = f"{orig_txt or ''}\n{render_text or ''}"
+    non_sp_tr = len(re.sub(r"\s+", "", render_text or ""))
+    if non_sp_tr == 0:
+        return 0
+
+    has_burst_punct = bool(_BURST_PUNCT_RE.search(combined)) or (
+        (render_text or "").count("！") + (render_text or "").count("!") >= 2
+    )
+    has_single_excl = ("！" in combined) or ("!" in combined)
+    size_ratio = (raw_src_fs / page_baseline_1x) if (has_page_baseline and page_baseline_1x > 1.0) else 1.0
+
+    # Level 2: dramatic shout / climax burst (no >=4 char cliff — preserves 1-3 char impact shouts!)
+    if has_page_baseline and size_ratio >= 1.48:
+        return 2
+    if has_burst_punct:
+        if (not has_page_baseline) or (size_ratio >= 1.22) or (non_sp_tr <= 8 and size_ratio >= 1.05):
+            return 2
+
+    # Level 1: excited / emphasized dialogue (keeps louder size without font switch)
+    if has_page_baseline and size_ratio >= 1.25:
+        return 1
+    if has_single_excl and non_sp_tr <= 10 and (not has_page_baseline or size_ratio >= 1.08):
+        return 1
+
+    return 0
+
+
 class TypographyEngine:
     """
     Unified high-level Typography Engine for Automatic Manga Translation.
@@ -357,6 +403,17 @@ class TypographyEngine:
         "microsoft yahei": "msyh.ttc",
         "ms yahei": "msyh.ttc",
         "微软雅黑": "msyh.ttc",
+        "微软雅黑粗体": "msyhbd.ttc",
+        "msyhbd": "msyhbd.ttc",
+        "思源黑体特粗": "NotoSansSC-VF.ttf",
+        "思源黑体粗体": "NotoSansSC-VF.ttf",
+        "notosanssc heavy": "NotoSansSC-VF.ttf",
+        "noto sans sc black": "NotoSansSC-VF.ttf",
+        "等线粗体": "Dengb.ttf",
+        "华文琥珀": "STHUPO.TTF",
+        "sthupo": "STHUPO.TTF",
+        "华文行楷": "STXINGKA.TTF",
+        "stxingkai": "STXINGKA.TTF",
         "simhei": "simhei.ttf",
         "黑体": "simhei.ttf",
         "simsun": "simsun.ttc",
@@ -399,6 +456,13 @@ class TypographyEngine:
         "segoe ui emoji": "seguiemj.ttf",
     }
 
+    _FONT_VAR_WEIGHT_MAP = {
+        "思源黑体特粗": 900,
+        "notosanssc heavy": 900,
+        "noto sans sc black": 900,
+        "思源黑体粗体": 700,
+    }
+
     _GLOBAL_FONT_CACHE: Dict[Tuple[Any, ...], Any] = {}
     _GLOBAL_FONT_PATH_CACHE: Dict[str, Optional[str]] = {}
     _GLOBAL_FONT_CMAP_CACHE: Dict[str, Optional[set]] = {}
@@ -437,6 +501,12 @@ class TypographyEngine:
             os.path.join(os.getcwd(), "assets", "fonts", filename),
             os.path.join(win_fonts, filename),
         ]
+        if self._is_heavy_font(clean_name):
+            # Heavy/impact fonts must fall back to bold/heavy alternatives rather than thin regular fonts
+            for heavy_fb in ["msyhbd.ttc", "simhei.ttf", "STHUPO.TTF", "SmileySans-Oblique.ttf"]:
+                candidates.append(os.path.join(repo_root, "assets", "fonts", heavy_fb))
+                candidates.append(os.path.join(os.getcwd(), "assets", "fonts", heavy_fb))
+                candidates.append(os.path.join(win_fonts, heavy_fb))
         for fallback in ["LXGWWenKaiLite-Regular.ttf", "msyh.ttc", "simhei.ttf", "arial.ttf"]:
             candidates.append(os.path.join(repo_root, "assets", "fonts", fallback))
             candidates.append(os.path.join(win_fonts, fallback))
@@ -567,7 +637,10 @@ class TypographyEngine:
     @staticmethod
     def _is_heavy_font(font_family: str) -> bool:
         fl = (font_family or "").lower()
-        return any(tok in fl for tok in ("w7", "w8", "w9", "bold", "heavy", "黑体", "simhei", "得意黑", "smileysans"))
+        return any(tok in fl for tok in (
+            "w7", "w8", "w9", "bold", "heavy", "black",
+            "特粗", "粗体", "琥珀", "黑体", "simhei", "msyhbd", "sthupo", "dengb", "得意黑", "smileysans"
+        ))
 
     @staticmethod
     def _render_rotated_glyph_pil(
@@ -659,6 +732,13 @@ class TypographyEngine:
         if font_path:
             try:
                 font = ImageFont.truetype(font_path, int_size)
+                clean_k = font_family.split("(")[0].split("（")[0].strip().lower()
+                var_w = self._FONT_VAR_WEIGHT_MAP.get(clean_k)
+                if var_w is not None and hasattr(font, "set_variation_by_axes"):
+                    try:
+                        font.set_variation_by_axes([var_w])
+                    except Exception:
+                        pass
             except Exception as e:
                 logger.warning(f"Could not load font {font_path}: {e}")
 
@@ -1051,8 +1131,15 @@ class TypographyEngine:
         from app.core.pipeline.utils import is_block_ignored_onomatopoeia
         scale_val = max(0.1, float(cfg.font_size_scale))
         eff_min = float(cfg.min_font_size)
-        hard_max = max(eff_min, float(getattr(cfg, "max_font_size", 72) or 72))
+        base_max_fs = float(getattr(cfg, "max_font_size", 72) or 72)
+        min_img_dim = float(max(1, min(w_img, h_img)))
+        # Scale default max_font_size proportionally on high-res (>1400px short-edge) scans
+        # so 4K/6K dialogue and shouting bubbles are never crushed to 72px.
+        res_scale = (min_img_dim / 1200.0) if (min_img_dim > 1400.0 and base_max_fs >= 60.0) else 1.0
+        hard_max = max(eff_min, base_max_fs * res_scale)
         auto_ls = getattr(cfg, "auto_line_spacing", True)
+        auto_emphasis = bool(getattr(cfg, "auto_emphasis_style", True))
+        emphasis_font_cfg = str(getattr(cfg, "emphasis_font_family", "思源黑体特粗") or "").strip()
 
         # Safely expand tight dialogue boxes into enclosing white speech-bubble interiors
         expanded_rects = (
@@ -1230,21 +1317,63 @@ class TypographyEngine:
                 "needs_auto_fit": needs_auto_fit,
                 "est_src_fs": est_src_fs, "raw_src_fs": raw_src_fs, "is_anchor": is_anchor,
                 "is_body_tier": False, "font_size": eff_min,
+                "emphasis_level": 0,
+                "v_layout": self.vertical_layout,
+                "base_line_spacing": float(cfg.line_spacing),
             })
 
-        # Page-level dialogue baseline harmonization: keep uniform dialogue blocks on the same page consistent
-        # instead of letting loose/short blocks inflate while tighter blocks double-shrink by font_scale.
-        anchor_vals = [
-            it["est_src_fs"] for it in prepared_items
+        # Page-level dialogue baseline harmonization: keep calm dialogue blocks uniform
+        # while allowing dramatic shouts & emotional bursts to keep their impact size and heavy font.
+        anchor_items = [
+            it for it in prepared_items
             if it["is_anchor"] and not it["is_sfx"] and it["needs_auto_fit"]
         ]
-        has_page_baseline = len(anchor_vals) >= 2
-        if has_page_baseline:
-            page_baseline_1x = float(np.median(anchor_vals))
-            page_target_fs = max(eff_min, min(hard_max, page_baseline_1x * scale_val))
+        has_page_baseline = len(anchor_items) >= 2
+        page_baseline_1x = float(np.median([it["est_src_fs"] for it in anchor_items])) if has_page_baseline else 0.0
+        # Compare uncapped raw_src_fs against uncapped raw page median (apples-to-apples) for emphasis detection
+        page_raw_baseline = float(np.median([it["raw_src_fs"] for it in anchor_items])) if has_page_baseline else 0.0
+        page_target_fs = max(eff_min, min(hard_max, page_baseline_1x * scale_val)) if has_page_baseline else 0.0
+
+        # Resolve per-block emphasis style (impact font + tight horizontal spacing for Level 2 shouts) before auto-fit
+        for it in prepared_items:
+            block = it["block"]
+            emp_level = (
+                _detect_block_emphasis_level(
+                    it["orig_txt"],
+                    it["render_text"],
+                    it["raw_src_fs"],
+                    page_raw_baseline,
+                    it["is_sfx"],
+                    has_page_baseline,
+                )
+                if auto_emphasis else 0
+            )
+            it["emphasis_level"] = emp_level
+            if emp_level >= 2 and not it["is_sfx"]:
+                if block.font_family_override is None and emphasis_font_cfg and emphasis_font_cfg != "跟随主字体":
+                    it["font_family"] = emphasis_font_cfg
+                    it["font_loader"] = lambda fs, ff=emphasis_font_cfg: self.get_font(ff, fs)
+                    if block.font_bold_override is None:
+                        # Native heavy/bold fonts (e.g. NotoSansSC Heavy 900, msyhbd) are crisp without fake-bold blur
+                        it["is_bold"] = not self._is_heavy_font(emphasis_font_cfg)
+                elif block.font_bold_override is None and not self._is_heavy_font(it["font_family"]):
+                    it["is_bold"] = True
+                it["base_line_spacing"] = max(1.08, float(cfg.line_spacing) * 0.88)
+                ff_cur = it["font_family"]
+                it["evaluator"] = TypographyLayoutEvaluator(
+                    it["font_loader"],
+                    self.line_breaker,
+                    self.vertical_layout,
+                    is_bold=it["is_bold"],
+                    line_spacing=it["base_line_spacing"],
+                    auto_line_spacing=auto_ls,
+                    speaker_turn_count=it["speaker_turn_count"],
+                    char_font_resolver=lambda ch, fs, ff=ff_cur: self.resolve_char_font(ff, ch, fs),
+                )
 
         for it in prepared_items:
             block = it["block"]
+            emp_level = it["emphasis_level"]
             if block.font_size_override is not None:
                 it["font_size"] = float(block.font_size_override)
             elif not cfg.auto_fit_font_size:
@@ -1266,13 +1395,17 @@ class TypographyEngine:
                 it["font_size"] = fit_res.optimal_font_size
             else:
                 non_sp = len(re.sub(r"\s+", "", it["orig_txt"]))
-                is_large_display = (it["raw_src_fs"] > page_baseline_1x * 1.65) and (non_sp >= 4)
-                is_tiny_footnote = (it["raw_src_fs"] < page_baseline_1x * 0.55) and (non_sp >= 4)
+                is_large_display = (emp_level >= 1) or ((it["raw_src_fs"] > page_baseline_1x * 1.65) and (non_sp >= 4))
+                is_tiny_footnote = (emp_level == 0) and (it["raw_src_fs"] < page_baseline_1x * 0.55) and (non_sp >= 4)
                 it["is_body_tier"] = not (is_large_display or is_tiny_footnote)
-                block_target = (
-                    page_target_fs if it["is_body_tier"]
-                    else min(hard_max, max(eff_min, it["raw_src_fs"] * scale_val))
-                )
+                if emp_level >= 2:
+                    block_target = min(hard_max, max(page_target_fs * 1.32, it["raw_src_fs"] * scale_val * 1.08))
+                elif emp_level == 1:
+                    block_target = min(hard_max, max(page_target_fs * 1.16, it["raw_src_fs"] * scale_val))
+                elif it["is_body_tier"]:
+                    block_target = page_target_fs
+                else:
+                    block_target = min(hard_max, max(eff_min, it["raw_src_fs"] * scale_val))
                 fit_res = self.auto_fit_engine.fit_text(
                     text=it["render_text"],
                     box_w=float(it["box_w_eff"]),
@@ -1449,8 +1582,9 @@ class TypographyEngine:
             avail_h = max(4.0, draw_box_h - 2 * py)
 
             if is_vertical:
+                v_layout = it["v_layout"]
                 # Use the exact same padded available bounds as AutoFitEngine to keep layout parity
-                cols, tot_w, tot_h = self.vertical_layout.compute_layout(
+                cols, tot_w, tot_h = v_layout.compute_layout(
                     text=render_text,
                     font_size=font_size,
                     box_x=rel_x + px,
@@ -1473,7 +1607,7 @@ class TypographyEngine:
                         )
                     else:
                         for p, p_hex in zip(v_paragraphs, para_hexes):
-                            p_cols = self.vertical_layout.wrap_vertical_columns(p, avail_h, font_size, balance=True)
+                            p_cols = v_layout.wrap_vertical_columns(p, avail_h, font_size, balance=True)
                             col_hex_list.extend([p_hex] * len(p_cols))
 
                 for col_idx, col in enumerate(cols):
@@ -1564,7 +1698,7 @@ class TypographyEngine:
                     len(lines),
                     font_size,
                     avail_h,
-                    base_spacing=cfg.line_spacing,
+                    base_spacing=it["base_line_spacing"],
                     auto_enabled=auto_ls
                 )
                 line_h = font_size * eff_line_spacing

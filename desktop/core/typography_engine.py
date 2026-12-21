@@ -42,6 +42,9 @@ FONT_NAME_MAP = {
     "kaiti": "simkai.ttf",
     "microsoft yahei": "msyh.ttc",
     "微软雅黑": "msyh.ttc",
+    "微软雅黑粗体": "msyhbd.ttc",
+    "思源黑体特粗": "NotoSansSC-VF.ttf",
+    "华文琥珀": "STHUPO.TTF",
     "simhei": "simhei.ttf",
     "黑体": "simhei.ttf",
 }

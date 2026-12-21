@@ -741,3 +741,79 @@ def test_expand_blocks_into_enclosed_white_bubble_and_skip_blank_canvas():
     assert ex >= 190 and (ex + ew) <= 410  # Safely inside bubble borders
     # Must NOT mutate original block coordinates
     assert tight.xmin == 45.0 and tight.xmax == 55.0
+
+
+def test_resolution_adaptive_font_ceiling_and_dynamic_emphasis_impact(monkeypatch):
+    from app.core.typography.engine import _detect_block_emphasis_level
+
+    # 1. Unit checks for _detect_block_emphasis_level (no >=4 char cliff on short shouts!)
+    assert _detect_block_emphasis_level("おはよう", "早安。", 30.0, 30.0, False, True) == 0
+    assert _detect_block_emphasis_level("なんで？", "为什么？", 30.0, 30.0, False, True) == 0
+    assert _detect_block_emphasis_level("えっ！", "咦！", 34.0, 30.0, False, True) == 1
+    assert _detect_block_emphasis_level("だめっ！！", "不行！！", 33.0, 30.0, False, True) == 2
+    assert _detect_block_emphasis_level("あっ", "啊！！", 50.0, 30.0, False, True) == 2
+
+    # 2. High-res 4K/6K page must NOT cap dialogue/shouts at 72px, and dramatic shouts
+    #    must switch to emphasis_font_family and render larger than calm body dialogue.
+    eng = TypographyEngine()
+    recorded_draws = []
+    orig_get_font = eng.get_font
+
+    def spy_get_font(ff, sz):
+        recorded_draws.append((ff, float(sz)))
+        return orig_get_font(ff, sz)
+
+    monkeypatch.setattr(eng, "get_font", spy_get_font)
+
+    # Simulated high-res 3000x4200 manga scan (res_scale = 3000/1200 = 2.5 -> hard_max = 180px)
+    bg = np.full((4200, 3000, 3), 255, dtype=np.uint8)
+    blocks = [
+        TranslationBlock(
+            id="calm1", xmin=70.0, ymin=10.0, xmax=80.0, ymax=36.0,
+            original_text="今日はいい天気ですね、散歩しよう。",
+            translated_text="今天天气真不错，去散步吧。",
+            line_count=3, direction=TextDirection.VERTICAL.value,
+        ),
+        TranslationBlock(
+            id="calm2", xmin=50.0, ymin=10.0, xmax=60.0, ymax=36.0,
+            original_text="うん、そうしようか、駅前で待ってる。",
+            translated_text="嗯，好啊，我在车站前等你。",
+            line_count=3, direction=TextDirection.VERTICAL.value,
+        ),
+        TranslationBlock(
+            id="shout1", xmin=10.0, ymin=10.0, xmax=28.0, ymax=42.0,
+            original_text="ダメッ！！",
+            translated_text="不行！！",
+            line_count=1, direction=TextDirection.VERTICAL.value,
+        ),
+    ]
+
+    cfg = StyleConfig(
+        font_family="华康方圆体W7",
+        font_size_scale=1.2,
+        max_font_size=72,
+        auto_emphasis_style=True,
+        emphasis_font_family="思源黑体特粗",
+    )
+    out = eng.render_page(bg, blocks, cfg)
+    assert out is not None and out.shape == bg.shape
+
+    calm_sizes = [sz for ff, sz in recorded_draws if ff == "华康方圆体W7"]
+    shout_sizes = [sz for ff, sz in recorded_draws if ff == "思源黑体特粗"]
+    assert calm_sizes, "Calm dialogue should render with primary font"
+    assert shout_sizes, "High-impact burst shout should switch to emphasis impact font"
+    # High-res adaptive ceiling must exceed legacy 72px cap!
+    assert max(shout_sizes) > 100.0
+    assert max(shout_sizes) > max(calm_sizes) * 1.15
+
+    # 3. Disabling auto_emphasis_style keeps primary font on all blocks
+    recorded_draws.clear()
+    cfg_off = StyleConfig(
+        font_family="华康方圆体W7",
+        font_size_scale=1.2,
+        max_font_size=72,
+        auto_emphasis_style=False,
+        emphasis_font_family="思源黑体特粗",
+    )
+    eng.render_page(bg, blocks, cfg_off)
+    assert all(ff == "华康方圆体W7" for ff, _ in recorded_draws)

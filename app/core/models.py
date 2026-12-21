@@ -325,6 +325,8 @@ class StyleConfig:
     auto_stroke_width: bool = True
     font_bold: bool = False
     font_italic: bool = False
+    auto_emphasis_style: bool = True
+    emphasis_font_family: str = "思源黑体特粗"
     onomatopoeia_mode: str = OnomatopoeiaMode.NORMAL.value
     reading_direction: str = ReadingOrderMode.MANGA_RTL.value
     export_compressed: bool = False
