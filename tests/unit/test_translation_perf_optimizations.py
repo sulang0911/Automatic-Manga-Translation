@@ -577,6 +577,47 @@ def test_auto_glossary_extracts_recurring_names_without_overwriting_user_terms()
     assert mgr._chapter_context.glossary["冴木"] == "用户自定义冴木"
 
 
+def test_auto_glossary_respects_script_boundaries_and_prolonged_katakana():
+    seen_candidates: List[str] = []
+
+    class CandidateCaptureProvider(BaseTranslationProvider):
+        def supports_vision(self):
+            return False
+
+        def translate_text_blocks(self, blocks, source_lang="ja", target_lang="简体中文", context=None, progress_callback=None):
+            mapping = {"アーニャ": "阿尼亚", "ソフィア": "索菲娅", "ひなた": "日向"}
+            for b in blocks:
+                seen_candidates.append(b.original_text)
+                b.translated_text = mapping.get(b.original_text, b.original_text)
+            return blocks
+
+        def translate_vision(self, image_bytes, target_lang="简体中文", source_lang=None, progress_callback=None):
+            return []
+
+        def test_connection(self):
+            return None
+
+    mgr = TranslationManager()
+    TranslationManager.register_provider("mock_gl_boundary", CandidateCaptureProvider)
+    mgr.set_active_provider("mock_gl_boundary", ProviderConfig(provider_name="mock_gl_boundary", api_key="k"))
+
+    pages = [
+        [
+            TranslationBlock(id="1", original_text="ありがとお母さん、本当のお父さんじゃないとお母さんも困るよ"),
+            TranslationBlock(id="2", original_text="もう帰るけど赤ちゃんみたい、ヤバいよ変態さん、たくさんあるね"),
+            TranslationBlock(id="3", original_text="そ、ソフィアちゃん！アーニャちゃんも、ひなたちゃんも来て！"),
+        ],
+        [
+            TranslationBlock(id="4", original_text="ありがとお母さん！本当のお父さんにんにサンタさん、しもべさん"),
+            TranslationBlock(id="5", original_text="もう帰るけど赤ちゃん、ヤバいよ変態さん、たくさん食べた"),
+            TranslationBlock(id="6", original_text="ひなたちゃん、ソフィアちゃんとアーニャちゃん"),
+        ],
+    ]
+    learned = mgr.extract_auto_glossary(pages, source_lang="japan", target_lang="简体中文")
+    assert set(seen_candidates) == {"ソフィア", "アーニャ", "ひなた"}
+    assert learned == {"ソフィア": "索菲娅", "アーニャ": "阿尼亚", "ひなた": "日向"}
+
+
 def test_local_ollama_recommended_batch_limits_and_unload(monkeypatch):
     from app.core.translation import base as tbase
 

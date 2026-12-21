@@ -323,6 +323,34 @@ class TranslationManager:
         "DAMN", "HELL", "HEY", "YEAH", "YES", "NO", "OH", "AH", "UGH", "HUH", "WHAT",
         "WHY", "WHEN", "WHERE", "AFTERWORD", "END", "PAGE", "CHAPTER", "STAGE",
     })
+    _AUTO_GLOSSARY_JA_SMALL_START = frozenset("ぁぃぅぇぉっゃゅょゎーァィゥェォッャュョヮヵヶ")
+    _AUTO_GLOSSARY_JA_STOP = frozenset({
+        # Kinship / honorific common nouns (with or without お/ご)
+        "お兄", "お姉", "おじ", "おば", "おじい", "おばあ", "お嬢", "お姫", "お客", "お母", "お父",
+        "おかあ", "おとう", "おにい", "おねえ", "ご主人", "主人", "お医者", "医者", "お巡り",
+        "お隣", "お嫁", "お婿", "お猿", "お前", "お宅", "兄貴", "姉貴", "姉御", "旦那", "奥様",
+        # Roles / titles / common nouns
+        "先生", "先輩", "後輩", "担任", "同級", "級友", "生徒", "友達", "仲間", "彼女", "彼氏",
+        "恋人", "子供", "大人", "人間", "家族", "両親", "親戚", "近所", "新妻", "人妻", "主婦",
+        "幼馴染", "貴族", "女王", "王子", "王女", "姫君", "騎士", "勇者", "魔王", "魔女", "妖精",
+        "天使", "悪魔", "神様", "王様", "姫様", "幽霊", "編集", "大家", "警察", "警官", "師匠",
+        "監督", "変態", "痴漢", "メイド", "執事", "サンタ", "ママ", "パパ", "センパイ", "センセイ",
+        "オジ", "オバ", "オニイ", "オネエ", "オカア", "オトウ", "ボク", "オレ", "キミ", "アナタ",
+        "アンタ", "ミナ", "ミンナ",
+        # Common hiragana non-names & false-splits (e.g. たくさん, みなさん, しもべさん)
+        "たく", "みな", "みんな", "だれ", "だれか", "なにか", "しもべ", "あなた", "あんた",
+        "わたし", "あたし", "きみ", "ぼく", "おれ", "うち", "じぶん", "ひと", "ほんと", "ちょっと",
+        "もっと", "ずっと", "やっぱ", "だって", "だけど", "けれど", "だから", "それで", "じゃあ",
+        "ほら", "ねえ", "おい", "あの", "この", "その", "どの", "いま", "あと", "まえ", "まだ",
+        "もう", "すぐ", "なに", "なん", "どこ", "いつ", "どう", "そう", "よう", "ない", "ある",
+        "いる", "する", "なる", "くる", "いく", "みる", "いい", "よい", "いや", "だめ",
+        # Short katakana onomatopoeia
+        "ニャ", "ワン", "チュ", "ハァ", "アッ", "ンッ", "フッ", "クッ", "エッ", "オッ",
+    })
+    _AUTO_GLOSSARY_JA_STOP_SUFFIXES = ("委員", "長", "屋", "者", "員", "様", "君", "達", "たち")
+    _AUTO_GLOSSARY_JA_KANJI_RE = re.compile(r'([おご]?)(?<![一-龥])([一-龥]{2,4})(ちゃん|くん|君|さん|様|先生|先輩)')
+    _AUTO_GLOSSARY_JA_KATA_RE = re.compile(r'(?<![ァ-ヶー])([ァ-ヶ][ァ-ヶー]{1,7})(ちゃん|くん|君|さん|様|先生|先輩)')
+    _AUTO_GLOSSARY_JA_HIRA_RE = re.compile(r'(?<![ぁ-んー])([ぁ-ん][ぁ-んー]{1,3})(ちゃん|くん|君|さん|様|先生|先輩)')
 
     def _record_recent_history(self, blocks: List[TranslationBlock], max_items: int = 4) -> None:
         """Persists trailing translated dialogue pairs on chapter context for cross-page continuity."""
@@ -507,10 +535,30 @@ class TranslationManager:
                 txt = (b.original_text if isinstance(b, TranslationBlock) else (b.get("original_text") or "")).strip()
                 if not txt:
                     continue
-                # Japanese honorific stems: e.g. 冴木くん, 愛梨ちゃん, 西園寺さん, 佐藤さん, 坊ちゃま
-                for stem, _hon in re.findall(r'([一-龥ぁ-んァ-ヶ]{2,5})(ちゃん|くん|君|さん|様|先生|先輩)', txt):
-                    if stem not in ("お兄", "お姉", "おじ", "おば", "お嬢", "お客", "お母", "お父", "ご主人"):
-                        ja_counts[stem] += 1
+                # Japanese honorific stems split by script boundary so preceding particles/verbs
+                # (e.g. 'ないとお母さん', '帰るけど赤ちゃん') never bleed into stems, and katakana 'ー' is kept (e.g. 'アーニャ').
+                for pfx, stem, hon in self._AUTO_GLOSSARY_JA_KANJI_RE.findall(txt):
+                    if (pfx and (pfx + stem) in self._AUTO_GLOSSARY_JA_STOP) or stem in self._AUTO_GLOSSARY_JA_STOP:
+                        continue
+                    if (stem + hon) in self._AUTO_GLOSSARY_JA_STOP or stem.endswith(self._AUTO_GLOSSARY_JA_STOP_SUFFIXES):
+                        continue
+                    ja_counts[stem] += 1
+                for stem, hon in self._AUTO_GLOSSARY_JA_KATA_RE.findall(txt):
+                    if stem[0] in self._AUTO_GLOSSARY_JA_SMALL_START or len(stem.replace("ー", "")) < 2:
+                        continue
+                    if stem in self._AUTO_GLOSSARY_JA_STOP or (stem + hon) in self._AUTO_GLOSSARY_JA_STOP:
+                        continue
+                    ja_counts[stem] += 1
+                for stem, hon in self._AUTO_GLOSSARY_JA_HIRA_RE.findall(txt):
+                    if (
+                        stem[0] in self._AUTO_GLOSSARY_JA_SMALL_START
+                        or stem.startswith(("お", "ご"))
+                        or len(stem.replace("ー", "")) < 2
+                    ):
+                        continue
+                    if stem in self._AUTO_GLOSSARY_JA_STOP or (stem + hon) in self._AUTO_GLOSSARY_JA_STOP:
+                        continue
+                    ja_counts[stem] += 1
                 # English honorific stems: e.g. Hisui-san, Ruri-chan, Goda-sensei
                 for stem, _hon in re.findall(r'\b([A-Za-z]{3,16})-(san|chan|kun|sensei|sama|senpai)\b', txt, re.I):
                     up = stem.upper()
@@ -559,7 +607,14 @@ class TranslationManager:
         learned: Dict[str, str] = {}
         for term, blk in zip(candidates, translated):
             dst = clean_translation_syntax(blk.translated_text or "", term, target_lang=target_lang).strip(" 。，！？!?.,\"'“”「」")
-            if not dst or dst == term or len(dst) > 16 or "\n" in dst or dst.startswith("[翻译错误"):
+            if (
+                not dst
+                or dst == term
+                or len(dst) > 10
+                or "\n" in dst
+                or any(p in dst for p in "。！？!?，,")
+                or dst.startswith("[翻译错误")
+            ):
                 continue
             if term not in self._chapter_context.glossary:
                 self._chapter_context.glossary[term] = dst
