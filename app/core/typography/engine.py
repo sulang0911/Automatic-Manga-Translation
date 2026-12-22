@@ -316,35 +316,35 @@ def _estimate_source_dialogue_size(
 
     if not is_vertical and orig_is_horizontal_script:
         if n_lines >= 2:
-            candidates.append(max(12.0, (bh / float(n_lines)) * 0.78))
+            candidates.append(max(12.0, (bh / float(n_lines)) * 0.75))
         elif n_lines == 1 and non_space_chars >= 4:
-            candidates.append(max(12.0, bh * (0.85 if bw >= bh * 2.2 else 0.72)))
+            candidates.append(max(12.0, bh * (0.81 if bw >= bh * 2.2 else 0.69)))
         elif n_lines == 1 and non_space_chars >= 1:
-            candidates.append(max(12.0, min(bw, bh) * 0.85))
+            candidates.append(max(12.0, min(bw, bh) * 0.81))
         if char_count >= 16:
-            est_area = math.sqrt((bw * bh) / max(1.0, char_count * 0.68))
+            est_area = math.sqrt((bw * bh) / max(1.0, char_count * 0.74))
             candidates.append(max(12.0, est_area))
         is_anchor = (non_space_chars >= 8) or (n_lines >= 2 and non_space_chars >= 4) or (bw >= bh * 2.2 and non_space_chars >= 4)
     elif is_vertical:
         if n_lines >= 2:
-            candidates.append(max(12.0, (bw / float(n_lines)) * 0.92))
+            candidates.append(max(12.0, (bw / float(n_lines)) * 0.88))
         elif n_lines == 1 and non_space_chars >= 2:
-            candidates.append(max(12.0, bw * (0.85 if bh >= bw * 2.2 else 0.72)))
+            candidates.append(max(12.0, bw * (0.81 if bh >= bw * 2.2 else 0.69)))
         elif n_lines == 1 and non_space_chars == 1:
-            candidates.append(max(12.0, min(bw, bh) * 0.85))
+            candidates.append(max(12.0, min(bw, bh) * 0.81))
         if non_space_chars >= 4:
-            est_area_v = math.sqrt((bw * bh) / max(1.0, non_space_chars * 1.25))
+            est_area_v = math.sqrt((bw * bh) / max(1.0, non_space_chars * 1.37))
             candidates.append(max(12.0, est_area_v))
         is_anchor = (n_lines >= 2 and non_space_chars >= 4) or (non_space_chars >= 6) or (bh >= bw * 2.2 and non_space_chars >= 3)
     else:
         if n_lines >= 2 and non_space_chars >= 4:
-            candidates.append(max(12.0, (bh / float(n_lines)) * 0.85))
+            candidates.append(max(12.0, (bh / float(n_lines)) * 0.81))
         elif n_lines == 1 and non_space_chars >= 2:
-            candidates.append(max(12.0, bh * (0.85 if bw >= bh * 2.2 else 0.72)))
+            candidates.append(max(12.0, bh * (0.81 if bw >= bh * 2.2 else 0.69)))
         elif n_lines == 1 and non_space_chars == 1:
-            candidates.append(max(12.0, min(bw, bh) * 0.85))
+            candidates.append(max(12.0, min(bw, bh) * 0.81))
         if non_space_chars >= 6:
-            est_area_h = math.sqrt((bw * bh) / max(1.0, non_space_chars * 1.25))
+            est_area_h = math.sqrt((bw * bh) / max(1.0, non_space_chars * 1.37))
             candidates.append(max(12.0, est_area_h))
         is_anchor = (n_lines >= 2 and non_space_chars >= 4) or (non_space_chars >= 6) or (bw >= bh * 2.2 and non_space_chars >= 3)
 
