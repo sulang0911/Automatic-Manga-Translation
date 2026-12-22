@@ -691,11 +691,13 @@ def extract_coherent_bubble_text_mask(
     poly_mask: Optional[np.ndarray] = None,
     stroked_mask_in_crop: Optional[np.ndarray] = None,
     threshold: int = 20,
-) -> Optional[np.ndarray]:
+    return_details: bool = False,
+) -> Any:
     """
     Returns an interior high-contrast text mask for non-uniform/border-grazed coherent bubbles
     when stroked_mask is None, false-triggered only on the bubble outline, or flooded the bubble fill.
     Returns None when the crop is a true stroked/3D scene so stroked_mask remains active.
+    When return_details=True, returns (tm_clean, bgr_tuple, border_arcs, is_flat_solid) or None.
     """
     if crop is None or crop.size == 0 or crop.ndim != 3:
         return None
@@ -718,8 +720,27 @@ def extract_coherent_bubble_text_mask(
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
     eff_lum = float(0.299 * eff_bgr[2] + 0.587 * eff_bgr[1] + 0.114 * eff_bgr[0])
     bg_mask = np.abs(gray.astype(np.float32) - eff_lum) < 35.0
-    bg_std = float(np.std(gray[bg_mask])) if np.count_nonzero(bg_mask) > 20 else 99.0
-    if eff_dom < 0.58 or bg_std >= 12.0:
+    bg_count = int(np.count_nonzero(bg_mask))
+    bg_std = float(np.std(gray[bg_mask])) if bg_count > 20 else 99.0
+
+    # Dense bold text inside a solid white speech bubble can occupy 45-58% of a tight OCR box;
+    # accept it as a coherent white bubble only when the immediate exterior ring is also solid white.
+    dense_white_bubble = False
+    if eff_dom < 0.58 and eff_dom >= 0.40 and eff_lum >= 235.0 and bg_std < 9.0:
+        h_img, w_img = image.shape[:2]
+        pad_r = 8
+        rx1, ry1 = max(0, px_min - pad_r), max(0, py_min - pad_r)
+        rx2, ry2 = min(w_img, px_max + pad_r), min(h_img, py_max + pad_r)
+        ring_img = image[ry1:ry2, rx1:rx2]
+        if ring_img.size > 0:
+            ring_gray = cv2.cvtColor(ring_img, cv2.COLOR_BGR2GRAY) if ring_img.ndim == 3 else ring_img
+            ring_m = np.ones_like(ring_gray, dtype=bool)
+            ring_m[py_min - ry1:py_max - ry1, px_min - rx1:px_max - rx1] = False
+            ring_vals = ring_gray[ring_m]
+            if ring_vals.size > 16 and float(np.mean(ring_vals >= 235)) >= 0.75:
+                dense_white_bubble = True
+
+    if (eff_dom < 0.58 and not dense_white_bubble) or bg_std >= 12.0:
         return None
 
     bgr_tuple = (int(round(eff_bgr[0])), int(round(eff_bgr[1])), int(round(eff_bgr[2])))
@@ -735,13 +756,33 @@ def extract_coherent_bubble_text_mask(
     if fg_count < 8:
         return None
 
+    border_arcs = cv2.bitwise_and(tm, cv2.bitwise_not(tm_clean))
+    if bg_count > 20:
+        q75, q25 = np.percentile(gray[bg_mask], [75, 25])
+        bg_iqr = float(q75 - q25)
+        ch_std = float(np.max(np.std(c_f[bg_mask], axis=0)))
+    else:
+        bg_iqr = 99.0
+        ch_std = 99.0
+    exact_dom = float(np.mean(np.max(np.abs(c_f - eff_bgr), axis=2) < 15.0))
+    is_flat_solid = (
+        bg_std < 8.5
+        and ch_std < 9.5
+        and bg_iqr <= 6.0
+        and exact_dom >= (0.35 if dense_white_bubble else 0.45)
+    )
+
+    def _pack_result():
+        return (tm_clean, bgr_tuple, border_arcs, is_flat_solid) if return_details else tm_clean
+
     if stroked_mask_in_crop is None:
-        return tm_clean
+        return _pack_result()
 
     sm_cov = float(np.count_nonzero(fg_clean & (stroked_mask_in_crop > 0))) / float(fg_count)
-    bg_masked = float(np.count_nonzero(bg_mask & (stroked_mask_in_crop > 0))) / float(max(1, int(np.count_nonzero(bg_mask))))
+    bg_masked = float(np.count_nonzero(bg_mask & (stroked_mask_in_crop > 0))) / float(max(1, bg_count))
     dark_core_px = int(np.count_nonzero(gray < max(2.0, eff_lum - 10.0)))
     flooded_mono_bubble = (bg_masked > 0.55) and ((eff_lum < 68.0 and dark_core_px < 10) or eff_lum > 185.0)
-    if sm_cov < 0.50 or flooded_mono_bubble:
-        return tm_clean
+    flat_white_bubble = (eff_lum >= 225.0 and is_flat_solid)
+    if sm_cov < 0.50 or flooded_mono_bubble or dense_white_bubble or flat_white_bubble:
+        return _pack_result()
     return None

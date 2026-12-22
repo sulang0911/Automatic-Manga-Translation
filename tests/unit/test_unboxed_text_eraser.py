@@ -230,6 +230,47 @@ def test_is_unboxed_text_block_with_image_margin_detection():
     # With image context: recognizes it is in the top margin with uniform background
     assert is_unboxed_text_block(block_in_margin, canvas) is True
 
+    # A bordered speech bubble inside the top 16% of the page MUST NOT be misclassified as unboxed
+    bubble_canvas = np.full((1500, 1062, 3), 255, dtype=np.uint8)
+    cv2.ellipse(bubble_canvas, (313, 135), (85, 110), 0, 0, 360, (0, 0, 0), 3)
+    top_bubble = {
+        "id": "b_top_bubble",
+        "type": "bubble",
+        "polygon": [[273, 48], [353, 48], [353, 223], [273, 223]],
+    }
+    assert is_unboxed_text_block(top_bubble, bubble_canvas) is False
+
+    # A narrow single-column vertical dialogue bubble (aspect ~ 0.13) inside a bordered oval is NOT unboxed
+    cv2.ellipse(bubble_canvas, (900, 820), (45, 130), 0, 0, 360, (0, 0, 0), 3)
+    narrow_vert_bubble = {
+        "id": "b_narrow_vert",
+        "type": "bubble",
+        "polygon": [[886, 724], [905, 724], [905, 930], [886, 930]],
+    }
+    assert is_unboxed_text_block(narrow_vert_bubble, bubble_canvas) is False
+
+
+def test_erase_unboxed_preserves_exterior_curved_bubble_outline():
+    """
+    Even if erase_unboxed_text_block runs on an onomatopoeia/unboxed block near a curved
+    bubble border, exterior border-touching arcs strictly outside the core OCR box stay intact.
+    """
+    canvas = np.full((260, 220, 3), 255, dtype=np.uint8)
+    cv2.ellipse(canvas, (110, 130), (62, 100), 0, 0, 360, (0, 0, 0), 3)
+    cv2.putText(canvas, "HI", (90, 140), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 2)
+    block = {
+        "id": "b_onoma_in_oval",
+        "type": "onomatopoeia",
+        "polygon": [[86, 110], [134, 110], [134, 148], [86, 148]],
+    }
+    modified, mask_contrib = erase_unboxed_text_block(canvas, block)
+    assert mask_contrib is None
+    # Interior text erased cleanly
+    assert np.count_nonzero(cv2.cvtColor(modified[110:148, 86:134], cv2.COLOR_BGR2GRAY) < 200) == 0
+    # Left/right curved outline arcs (x=48 and x=172 at y=130) remain intact
+    assert int(modified[130, 48, 0]) < 40
+    assert int(modified[130, 172, 0]) < 40
+
 
 def test_erase_target_user_uploaded_image():
     """

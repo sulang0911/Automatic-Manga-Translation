@@ -996,3 +996,57 @@ def test_bordered_dark_and_translucent_oval_bubbles_clean_erasure():
     assert extract_coherent_bubble_text_mask(
         dark_stroked, dark_stroked[sy1:sy2, sx1:sx2], sx1, sy1, sx2, sy2, (20, 20, 20), stroked_mask_in_crop=sm_s
     ) is None
+
+
+def test_flat_white_coherent_bubble_solid_fills_without_lama_and_cleans_overhangs():
+    """
+    Regression test for pure-white speech bubbles whose tight OCR box clips a character stroke
+    or grazes the black bubble border:
+    1. Must direct solid-fill instead of routing to LaMa (avoiding hallucinated black streaks/dots).
+    2. Must absorb 2px clipped glyph overhang tips and detached punctuation dots outside the tight box.
+    3. Must preserve 100% of the curved black bubble border outline.
+    """
+    from desktop.core.inpaint_engine import InpaintEngine
+    from app.core.inpaint.color_analyzer import extract_coherent_bubble_text_mask
+
+    canvas = np.full((260, 200, 3), 180, dtype=np.uint8)
+    cv2.ellipse(canvas, (100, 130), (58, 102), 0, 0, 360, (255, 255, 255), -1)
+    cv2.ellipse(canvas, (100, 130), (58, 102), 0, 0, 360, (10, 10, 10), 3)
+    # Draw bold dark text where the right edge overhangs x2=130 by 3px, plus a tiny period dot 3px below y2=180
+    cv2.rectangle(canvas, (76, 80), (133, 175), (12, 12, 12), 3)
+    cv2.circle(canvas, (100, 184), 2, (12, 12, 12), -1)
+
+    # Tight OCR box grazing bottom/sides slightly and clipping 3px right overhang + bottom dot
+    x1, y1, x2, y2 = 60, 74, 130, 180
+    crop = canvas[y1:y2, x1:x2]
+    det = extract_coherent_bubble_text_mask(canvas, crop, x1, y1, x2, y2, (255, 255, 255), return_details=True)
+    assert det is not None
+    _, _, _, is_flat_solid = det
+    assert is_flat_solid is True
+
+    block = {
+        "id": "b_tight_white",
+        "type": "bubble",
+        "polygon": [[x1, y1], [x2, y1], [x2, y2], [x1, y2]],
+        "xmin": x1 / 200 * 100.0,
+        "ymin": y1 / 260 * 100.0,
+        "xmax": x2 / 200 * 100.0,
+        "ymax": y2 / 260 * 100.0,
+        "bg_color": "#FFFFFF",
+        "translated_text": "中文测试",
+    }
+
+    eng = InpaintEngine(mode="auto")
+    # Sabotage _lama to prove flat white bubbles NEVER invoke LaMa
+    called = []
+    eng._lama = lambda *a, **kw: called.append(True)
+    eng._lama_available = True
+    erased = eng.inpaint(canvas, [block])
+    assert called == [], "Flat solid white bubble must direct solid-fill without calling LaMa!"
+
+    # Interior + 3px right overhang + bottom punctuation dot must all be pure white
+    interior = cv2.cvtColor(erased[76:188, 72:136], cv2.COLOR_BGR2GRAY)
+    assert np.count_nonzero(interior < 240) == 0, "Clipped stroke overhang and punctuation dot must be cleanly erased"
+    # Curved black bubble outline on left (42, 130) and right (158, 130) must stay intact
+    assert int(erased[130, 42, 0]) < 40
+    assert int(erased[130, 158, 0]) < 40

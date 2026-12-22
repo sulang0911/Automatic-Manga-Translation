@@ -86,6 +86,78 @@ def blend_inpainted_image(original_img: np.ndarray, inpainted_img: np.ndarray, m
     result[y1:y2, x1:x2] = blended_roi
     return result
 
+def _fill_flat_bubble_with_overhang(
+    erased_img: np.ndarray,
+    qr_mask: np.ndarray,
+    px_min: int,
+    py_min: int,
+    px_max: int,
+    py_max: int,
+    inner_mask: np.ndarray,
+    fill_color: List[int],
+    dil_pixels: int,
+    border_arcs: Optional[np.ndarray] = None,
+) -> None:
+    """
+    Solid-fills a flat-color speech bubble while safely absorbing clipped 1-6px glyph overhangs
+    and tiny detached punctuation dots just outside tight OCR box bounds without ever touching
+    enclosing speech bubble borders or QR regions.
+    """
+    h_img, w_img = erased_img.shape[:2]
+    pad = max(6, min(12, dil_pixels + 6))
+    ox1 = max(0, px_min - pad)
+    oy1 = max(0, py_min - pad)
+    ox2 = min(w_img, px_max + pad)
+    oy2 = min(h_img, py_max + pad)
+
+    ov_crop = erased_img[oy1:oy2, ox1:ox2]
+    oh, ow = ov_crop.shape[:2]
+    ix0, iy0 = px_min - ox1, py_min - oy1
+    ix1, iy1 = px_max - ox1, py_max - oy1
+
+    core_ov = np.zeros((oh, ow), dtype=np.uint8)
+    core_ov[iy0:iy1, ix0:ix1] = inner_mask
+
+    protect = np.zeros((oh, ow), dtype=np.uint8)
+    if border_arcs is not None and np.any(border_arcs):
+        protect[iy0:iy1, ix0:ix1] = border_arcs
+
+    ov_tm = get_text_mask(ov_crop, fill_color, threshold=20)
+    if np.any(protect):
+        ov_tm[protect > 0] = 0
+
+    merged = core_ov.copy()
+    if np.any(ov_tm):
+        n_cc, cc_lbl, cc_stats, _ = cv2.connectedComponentsWithStats(ov_tm)
+        # Allow tiny detached punctuation dots (e.g. '！' dot, '…', '。') strictly inside margin
+        max_dot_dim = max(10, min(18, dil_pixels * 4))
+        for cid in range(1, n_cc):
+            lx, ly, lw_c, lh_c, area_c = [int(v) for v in cc_stats[cid]]
+            touches_outer = (lx == 0 or ly == 0 or lx + lw_c >= ow or ly + lh_c >= oh)
+            comp = (cc_lbl == cid)
+            if touches_outer:
+                # Never expand into exterior lines/bubble borders touching the outer window edge
+                if not np.any(comp & (core_ov > 0)):
+                    protect[comp] = 255
+                continue
+            overlaps_core = bool(np.any(comp & (core_ov > 0)))
+            is_small_punct = (lw_c <= max_dot_dim and lh_c <= max_dot_dim and area_c <= max_dot_dim * max_dot_dim)
+            if overlaps_core or is_small_punct:
+                merged[comp] = 255
+            else:
+                # Non-overlapping exterior foreground (e.g. nearby bubble stroke) stays protected
+                if not np.any(comp[iy0:iy1, ix0:ix1]):
+                    protect[comp] = 255
+
+    dilated = dilate_mask(merged, dil_pixels)
+    if np.any(protect):
+        dilated[protect > 0] = 0
+
+    qr_ov = qr_mask[oy1:oy2, ox1:ox2]
+    ov_crop[(dilated == 255) & (qr_ov == 0)] = fill_color
+    erased_img[oy1:oy2, ox1:ox2] = ov_crop
+
+
 _GLOBAL_SIMPLE_LAMA = None
 
 class InpaintEngine:
@@ -281,11 +353,11 @@ class InpaintEngine:
             explicit_black_box = bool(block_bg and isinstance(block_bg, str) and block_bg.strip().lower() == "#000000")
             if explicit_black_box or is_uniform or (block_type == "bubble" and is_uniform):
                 fill_color = target_bg_color if is_dark_bg else bg_color
-                dilated = dilate_mask(text_mask, adaptive_dil)
-                if not np.any(text_mask):
-                    dilated = dilate_mask(poly_mask, adaptive_dil)
-                crop[(dilated == 255) & (qr_mask_crop == 0)] = fill_color
-                erased_img[py_min:py_max, px_min:px_max] = crop
+                base_mask = text_mask if np.any(text_mask) else poly_mask
+                _fill_flat_bubble_with_overhang(
+                    erased_img, qr_mask, px_min, py_min, px_max, py_max,
+                    base_mask, fill_color, adaptive_dil,
+                )
             else:
                 pad_s = max(10, min(20, int(round(w_img * 0.005))))
                 epx_min = max(0, px_min - pad_s)
@@ -300,17 +372,31 @@ class InpaintEngine:
                     if stroked_mask is not None
                     else None
                 )
-                coherent_mask = extract_coherent_bubble_text_mask(
+                coherent_res = extract_coherent_bubble_text_mask(
                     erased_img, crop, px_min, py_min, px_max, py_max,
                     tuple(int(c) for c in bg_color),
                     poly_mask=poly_mask,
                     stroked_mask_in_crop=stroked_in_crop,
+                    return_details=True,
                 )
-                if coherent_mask is not None:
-                    dilated = dilate_mask(coherent_mask, min(adaptive_dil, 3))
-                    inpaint_mask[py_min:py_max, px_min:px_max] = cv2.bitwise_or(
-                        inpaint_mask[py_min:py_max, px_min:px_max], dilated
-                    )
+                if coherent_res is not None:
+                    coherent_mask, coh_bgr, border_arcs, is_flat_solid = coherent_res
+                    has_border_arcs = bool(border_arcs is not None and np.any(border_arcs))
+                    dil_r = min(adaptive_dil, 3) if has_border_arcs else min(adaptive_dil, 4)
+                    if is_flat_solid:
+                        # Direct solid-fill for flat monochrome speech bubbles prevents LaMa from
+                        # hallucinating dark streaks/dots near curved outlines or spiky shout borders.
+                        _fill_flat_bubble_with_overhang(
+                            erased_img, qr_mask, px_min, py_min, px_max, py_max,
+                            coherent_mask, list(coh_bgr), dil_r, border_arcs=border_arcs,
+                        )
+                    else:
+                        dilated = dilate_mask(coherent_mask, dil_r)
+                        if has_border_arcs:
+                            dilated = cv2.bitwise_and(dilated, cv2.bitwise_not(border_arcs))
+                        inpaint_mask[py_min:py_max, px_min:px_max] = cv2.bitwise_or(
+                            inpaint_mask[py_min:py_max, px_min:px_max], dilated
+                        )
                 elif stroked_mask is not None:
                     qr_exp = qr_mask[epy_min:epy_max, epx_min:epx_max]
                     stroked_mask[qr_exp > 0] = 0

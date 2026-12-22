@@ -146,6 +146,59 @@ class TestComicTextDetectorEngine:
         # Should be strictly rejected
         assert can_merge_pair(bubble_box, slanted_box, img_w=1000, img_h=1000) is False
 
+    def test_ctd_splits_upright_vertical_japanese_bubbles(self):
+        """
+        Verifies _cluster_lines_by_angle recognizes upright axis-aligned vertical Japanese
+        columns (angle == 0.0, height > 1.25 * width) and cleanly splits both side-by-side
+        bubbles across a thin dark outline AND vertically-stacked bubbles without shattering
+        columns inside a single bubble.
+        """
+        import cv2
+        from app.core.ocr.ctd_engine import _cluster_lines_by_angle
+
+        # Case 1: Two side-by-side vertical bubbles separated by a 4px black border at x=250
+        img_side = np.full((500, 600, 3), 255, dtype=np.uint8)
+        cv2.line(img_side, (250, 50), (250, 450), (0, 0, 0), 4)
+        lines_side = [
+            # Right bubble (2 vertical columns)
+            [[310, 100], [340, 100], [340, 380], [310, 380]],
+            [[268, 105], [298, 105], [298, 375], [268, 375]],
+            # Left bubble (2 vertical columns)
+            [[205, 100], [235, 100], [235, 380], [205, 380]],
+            [[163, 105], [193, 105], [193, 375], [163, 375]],
+        ]
+        groups_side = _cluster_lines_by_angle(lines_side, img_src=img_side)
+        assert len(groups_side) == 2
+        assert sorted(len(g) for g in groups_side) == [2, 2]
+
+        # Case 2: Two vertically-stacked vertical bubbles sharing the same X range
+        img_stack = np.full((700, 400, 3), 255, dtype=np.uint8)
+        cv2.line(img_stack, (50, 340), (350, 340), (0, 0, 0), 4)
+        lines_stack = [
+            # Top bubble (3 columns)
+            [[240, 80], [270, 80], [270, 310], [240, 310]],
+            [[200, 80], [230, 80], [230, 310], [200, 310]],
+            [[160, 80], [190, 80], [190, 310], [160, 310]],
+            # Bottom bubble (3 columns at identical X)
+            [[240, 370], [270, 370], [270, 600], [240, 600]],
+            [[200, 370], [230, 370], [230, 600], [200, 600]],
+            [[160, 370], [190, 370], [190, 600], [160, 600]],
+        ]
+        groups_stack = _cluster_lines_by_angle(lines_stack, img_src=img_stack)
+        assert len(groups_stack) == 2
+        assert sorted(len(g) for g in groups_stack) == [3, 3]
+
+        # Case 3: Single 3-column vertical bubble without barrier stays 1 group
+        img_single = np.full((500, 400, 3), 255, dtype=np.uint8)
+        lines_single = [
+            [[240, 80], [270, 80], [270, 340], [240, 340]],
+            [[200, 85], [230, 85], [230, 335], [200, 335]],
+            [[160, 90], [190, 90], [190, 330], [160, 330]],
+        ]
+        groups_single = _cluster_lines_by_angle(lines_single, img_src=img_single)
+        assert len(groups_single) == 1
+        assert len(groups_single[0]) == 3
+
 
 class TestPurePyTorchOCREngine:
     def test_ctd_engine_init(self):

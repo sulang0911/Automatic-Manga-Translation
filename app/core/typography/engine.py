@@ -238,8 +238,8 @@ class TypographyLayoutEvaluator:
             col_width = font_size * self.vertical_layout.column_spacing_ratio
             char_h = font_size * self.vertical_layout.char_spacing_ratio
 
-            total_w = len(raw_cols) * col_width
-            max_col_h = max((len(c) * char_h for c in raw_cols), default=0.0)
+            total_w = ((len(raw_cols) - 1) * col_width + font_size) if raw_cols else 0.0
+            max_col_h = max((((len(c) - 1) * char_h + font_size) for c in raw_cols if c), default=0.0)
 
             fits = (total_w <= max_w) and (max_col_h <= max_h)
             overflow_x = max(0.0, total_w - max_w)
@@ -319,6 +319,8 @@ def _estimate_source_dialogue_size(
             candidates.append(max(12.0, (bh / float(n_lines)) * 0.78))
         elif n_lines == 1 and non_space_chars >= 4:
             candidates.append(max(12.0, bh * (0.85 if bw >= bh * 2.2 else 0.72)))
+        elif n_lines == 1 and non_space_chars >= 1:
+            candidates.append(max(12.0, min(bw, bh) * 0.85))
         if char_count >= 16:
             est_area = math.sqrt((bw * bh) / max(1.0, char_count * 0.68))
             candidates.append(max(12.0, est_area))
@@ -328,6 +330,8 @@ def _estimate_source_dialogue_size(
             candidates.append(max(12.0, (bw / float(n_lines)) * 0.92))
         elif n_lines == 1 and non_space_chars >= 2:
             candidates.append(max(12.0, bw * (0.85 if bh >= bw * 2.2 else 0.72)))
+        elif n_lines == 1 and non_space_chars == 1:
+            candidates.append(max(12.0, min(bw, bh) * 0.85))
         if non_space_chars >= 4:
             est_area_v = math.sqrt((bw * bh) / max(1.0, non_space_chars * 1.25))
             candidates.append(max(12.0, est_area_v))
@@ -337,6 +341,8 @@ def _estimate_source_dialogue_size(
             candidates.append(max(12.0, (bh / float(n_lines)) * 0.85))
         elif n_lines == 1 and non_space_chars >= 2:
             candidates.append(max(12.0, bh * (0.85 if bw >= bh * 2.2 else 0.72)))
+        elif n_lines == 1 and non_space_chars == 1:
+            candidates.append(max(12.0, min(bw, bh) * 0.85))
         if non_space_chars >= 6:
             est_area_h = math.sqrt((bw * bh) / max(1.0, non_space_chars * 1.25))
             candidates.append(max(12.0, est_area_h))
@@ -390,6 +396,23 @@ def _detect_block_emphasis_level(
         return 1
 
     return 0
+
+
+def _resolve_block_rotation(block: TranslationBlock, orig_w: float, orig_h: float) -> Tuple[float, bool]:
+    """Resolves effective rotation angle, ignoring spurious detector angles on 1-char square boxes."""
+    eff_ang = block.get_effective_angle() if hasattr(block, "get_effective_angle") else (
+        block.angle_override if block.angle_override is not None else getattr(block, "angle", 0.0)
+    )
+    eff_ang = float(eff_ang or 0.0)
+    if abs(eff_ang) < 15.0:
+        return eff_ang, False
+    if getattr(block, "angle_override", None) is None:
+        txt = (getattr(block, "translated_text", None) or getattr(block, "original_text", None) or "").strip()
+        non_sp = re.sub(r"\s+", "", txt)
+        asp = float(orig_w) / max(1.0, float(orig_h))
+        if len(non_sp) <= 1 and 0.60 <= asp <= 1.65:
+            return 0.0, False
+    return eff_ang, True
 
 
 class TypographyEngine:
@@ -945,20 +968,22 @@ class TypographyEngine:
         blocks: List[TranslationBlock],
         max_grow_x: float = 0.75,
         max_grow_y: float = 0.25,
-    ) -> Dict[int, Tuple[int, int, int, int]]:
+        return_groups: bool = False,
+    ) -> Any:
         """
         Safely expands tight OCR dialogue boxes into the surrounding uniform white speech-bubble
-        interior (via resolution-adaptive connected components) with strict sibling collision
-        avoidance and enclosed-area caps (<=18% of page area, automatically skipping unboxed
-        white paper and all-white synthetic canvases).
-        Returns {block_index: (x, y, w, h)} in full-resolution pixels without mutating input blocks.
+        interior (via resolution-adaptive connected components) with per-side sibling clamping,
+        same-bubble split-column space rebalancing, and enclosed-area caps.
+        Returns {block_index: (x, y, w, h)} in full-resolution pixels without mutating input blocks
+        (or (expanded_dict, sibling_groups) when return_groups=True).
         """
         expanded: Dict[int, Tuple[int, int, int, int]] = {}
+        sibling_groups: List[List[int]] = []
         if erased_bgr is None or erased_bgr.size == 0 or not blocks:
-            return expanded
+            return (expanded, sibling_groups) if return_groups else expanded
         h_orig, w_orig = erased_bgr.shape[:2]
         if h_orig < 32 or w_orig < 32:
-            return expanded
+            return (expanded, sibling_groups) if return_groups else expanded
 
         scale = min(1.0, 1600.0 / float(max(h_orig, w_orig)))
         if scale < 1.0:
@@ -971,7 +996,7 @@ class TypographyEngine:
             w, h = w_orig, h_orig
             gray = cv2.cvtColor(erased_bgr, cv2.COLOR_BGR2GRAY) if erased_bgr.ndim == 3 else erased_bgr
 
-        pad_margin = max(8, int(round(w * 0.011)))
+        pad_margin = max(6, int(round(w * 0.0085)))
         px_boxes: List[List[int]] = []
         for b in blocks:
             px_boxes.append([
@@ -980,20 +1005,22 @@ class TypographyEngine:
                 int(round(float(b.xmax) / 100.0 * w)),
                 int(round(float(b.ymax) / 100.0 * h)),
             ])
+        orig_px_boxes = [list(box) for box in px_boxes]
 
         labels_cache: Dict[int, Any] = {}
+        comp_members: Dict[Tuple[int, int], List[int]] = {}
         for i, b in enumerate(blocks):
             if getattr(b, "type", BlockType.BUBBLE.value) == BlockType.ONOMATOPOEIA.value:
                 continue
             txt = (b.translated_text or b.original_text or "").strip()
             if not txt:
                 continue
-            eff_ang = b.get_effective_angle() if hasattr(b, "get_effective_angle") else float(getattr(b, "angle", 0.0) or 0.0)
-            if abs(float(eff_ang or 0.0)) >= 15.0:
-                continue
             x1, y1, x2, y2 = px_boxes[i]
             bw, bh = x2 - x1, y2 - y1
             if bw < 10 or bh < 10:
+                continue
+            _, is_rot = _resolve_block_rotation(b, float(bw), float(bh))
+            if is_rot:
                 continue
             roi = gray[max(0, y1):min(h, y2), max(0, x1):min(w, x2)]
             if roi.size == 0:
@@ -1016,57 +1043,209 @@ class TypographyEngine:
             if lbl == 0:
                 continue
             comp = (labels == lbl)
-            if int(comp.sum()) > int(0.18 * w * h):
-                continue
+            comp_ratio = float(comp.sum()) / float(w * h)
+            is_open_white_narrow = False
+            if comp_ratio > 0.18:
+                if (
+                    comp_ratio <= 0.48
+                    and bw < max(48, int(round(w * 0.048)))
+                    and bh >= bw * 2.2
+                    and bg_med >= 235.0
+                    and bg_std <= 12.0
+                ):
+                    is_open_white_narrow = True
+                else:
+                    continue
+            else:
+                comp_members.setdefault((thresh, lbl), []).append(i)
 
-            vy1 = min(h - 1, max(0, y1 + int(bh * 0.18)))
-            vy2 = min(h, max(vy1 + 1, y2 - int(bh * 0.18)))
+            if is_open_white_narrow:
+                vy1 = min(h - 1, max(0, y1))
+                vy2 = min(h, max(vy1 + 1, y2))
+                grow_x_px = min(int(max(bw * 1.15, 28)), max(36, int(round(w * 0.036))))
+            else:
+                vy1 = min(h - 1, max(0, y1 + int(bh * 0.18)))
+                vy2 = min(h, max(vy1 + 1, y2 - int(bh * 0.18)))
+                grow_x_px = int(max(bw * max_grow_x, 28))
             col_ok = comp[vy1:vy2, :].all(axis=0)
 
-            nx1 = x1
-            lim_l = max(0, x1 - int(max(bw * max_grow_x, 28)))
-            while nx1 > lim_l and col_ok[nx1 - 1]:
-                nx1 -= 1
-            nx1 = min(x1, nx1 + pad_margin)
+            sib_min_x, sib_max_x = 0, w
+            for j, (ox1, oy1, ox2, oy2) in enumerate(px_boxes):
+                if j == i:
+                    continue
+                if oy1 < y2 + 4 and oy2 > y1 - 4:
+                    if ox2 <= x1 + 2:
+                        sib_min_x = max(sib_min_x, ox2 + 4)
+                    elif ox1 >= x2 - 2:
+                        sib_max_x = min(sib_max_x, ox1 - 4)
 
-            nx2 = x2
-            lim_r = min(w, x2 + int(max(bw * max_grow_x, 28)))
-            while nx2 < lim_r and col_ok[nx2]:
-                nx2 += 1
-            nx2 = max(x2, nx2 - pad_margin)
+            lim_l = max(0, x1 - grow_x_px)
+            scan_l = max(0, lim_l - pad_margin)
+            wall_l = x1
+            while wall_l > scan_l and col_ok[wall_l - 1]:
+                wall_l -= 1
+            safe_l = lim_l if (wall_l == scan_l and scan_l > 0) else (wall_l + pad_margin)
+            nx1 = min(x1, max(lim_l, safe_l, min(x1, sib_min_x)))
 
-            hx1 = min(w - 1, max(0, nx1 + int((nx2 - nx1) * 0.18)))
-            hx2 = min(w, max(hx1 + 1, nx2 - int((nx2 - nx1) * 0.18)))
-            row_ok = comp[:, hx1:hx2].all(axis=1)
+            lim_r = min(w, x2 + grow_x_px)
+            scan_r = min(w, lim_r + pad_margin)
+            wall_r = x2
+            while wall_r < scan_r and col_ok[wall_r]:
+                wall_r += 1
+            safe_r = lim_r if (wall_r == scan_r and scan_r < w) else (wall_r - pad_margin)
+            nx2 = max(x2, min(lim_r, safe_r, max(x2, sib_max_x)))
 
-            ny1 = y1
-            lim_t = max(0, y1 - int(max(bh * max_grow_y, 18)))
-            while ny1 > lim_t and row_ok[ny1 - 1]:
-                ny1 -= 1
-            ny1 = min(y1, ny1 + pad_margin)
+            if is_open_white_narrow:
+                ny1, ny2 = y1, y2
+            else:
+                hx1 = min(w - 1, max(0, nx1 + int((nx2 - nx1) * 0.18)))
+                hx2 = min(w, max(hx1 + 1, nx2 - int((nx2 - nx1) * 0.18)))
+                row_ok = comp[:, hx1:hx2].all(axis=1)
 
-            ny2 = y2
-            lim_b = min(h, y2 + int(max(bh * max_grow_y, 18)))
-            while ny2 < lim_b and row_ok[ny2]:
-                ny2 += 1
-            ny2 = max(y2, ny2 - pad_margin)
+                sib_min_y, sib_max_y = 0, h
+                for j, (ox1, oy1, ox2, oy2) in enumerate(px_boxes):
+                    if j == i:
+                        continue
+                    if ox1 < nx2 + 4 and ox2 > nx1 - 4:
+                        if oy2 <= y1 + 2:
+                            sib_min_y = max(sib_min_y, oy2 + 4)
+                        elif oy1 >= y2 - 2:
+                            sib_max_y = min(sib_max_y, oy1 - 4)
+
+                grow_y_px = int(max(bh * max_grow_y, 18))
+                lim_t = max(0, y1 - grow_y_px)
+                scan_t = max(0, lim_t - pad_margin)
+                wall_t = y1
+                while wall_t > scan_t and row_ok[wall_t - 1]:
+                    wall_t -= 1
+                safe_t = lim_t if (wall_t == scan_t and scan_t > 0) else (wall_t + pad_margin)
+                ny1 = min(y1, max(lim_t, safe_t, min(y1, sib_min_y)))
+
+                lim_b = min(h, y2 + grow_y_px)
+                scan_b = min(h, lim_b + pad_margin)
+                wall_b = y2
+                while wall_b < scan_b and row_ok[wall_b]:
+                    wall_b += 1
+                safe_b = lim_b if (wall_b == scan_b and scan_b < h) else (wall_b - pad_margin)
+                ny2 = max(y2, min(lim_b, safe_b, max(y2, sib_max_y)))
 
             for j, (ox1, oy1, ox2, oy2) in enumerate(px_boxes):
                 if j == i:
                     continue
                 if not (nx2 <= ox1 - 4 or nx1 >= ox2 + 4 or ny2 <= oy1 - 4 or ny1 >= oy2 + 4):
-                    nx1, ny1, nx2, ny2 = x1, y1, x2, y2
-                    break
+                    orig_overlaps = not (x2 <= ox1 - 4 or x1 >= ox2 + 4 or y2 <= oy1 - 4 or y1 >= oy2 + 4)
+                    if not orig_overlaps:
+                        nx1, ny1, nx2, ny2 = x1, y1, x2, y2
+                        break
 
             if nx1 < x1 or ny1 < y1 or nx2 > x2 or ny2 > y2:
                 px_boxes[i] = [nx1, ny1, nx2, ny2]
+
+        # Rebalance horizontal span among split vertical sibling blocks sharing one enclosed bubble
+        max_sib_gap = max(18, int(round(w * 0.018)))
+        for (thresh, lbl), members in comp_members.items():
+            if len(members) < 2:
+                continue
+            vert_members = [
+                idx for idx in members
+                if (orig_px_boxes[idx][3] - orig_px_boxes[idx][1]) >= (orig_px_boxes[idx][2] - orig_px_boxes[idx][0]) * 1.15
+                and getattr(blocks[idx], "font_size_override", None) is None
+            ]
+            if len(vert_members) < 2:
+                continue
+            vert_members.sort(key=lambda idx: px_boxes[idx][0])
+            chains: List[List[int]] = []
+            for idx in vert_members:
+                placed = False
+                bx1, by1, bx2, by2 = px_boxes[idx]
+                for ch in chains:
+                    lx1, ly1, lx2, ly2 = px_boxes[ch[-1]]
+                    gap_x = bx1 - lx2
+                    ov_y = min(by2, ly2) - max(by1, ly1)
+                    min_h = max(1, min(by2 - by1, ly2 - ly1))
+                    if -2 <= gap_x <= max_sib_gap and ov_y >= 0.50 * min_h:
+                        ch.append(idx)
+                        placed = True
+                        break
+                if not placed:
+                    chains.append([idx])
+
+            comp = (labels_cache[thresh] == lbl)
+            est_fs = max(16.0, min(26.0, w * 0.021))
+            for ch in chains:
+                if len(ch) < 2:
+                    continue
+                sibling_groups.append(list(ch))
+                span_l = px_boxes[ch[0]][0]
+                span_r = px_boxes[ch[-1]][2]
+                gap_px = 4
+                avail_span = (span_r - span_l) - gap_px * (len(ch) - 1)
+                min_slot = max(28, int(round(est_fs * 1.35)))
+                if avail_span < min_slot * len(ch):
+                    continue
+                # Verify the entire horizontal span is clean white interior across the shared vertical core
+                core_y1 = max(0, max(px_boxes[idx][1] for idx in ch) + int(round(est_fs)))
+                core_y2 = min(h, min(px_boxes[idx][3] for idx in ch) - int(round(est_fs)))
+                if core_y2 <= core_y1 or not bool(comp[core_y1:core_y2, span_l:span_r].all()):
+                    continue
+
+                weights: List[float] = []
+                for idx in ch:
+                    txt = (blocks[idx].translated_text or blocks[idx].original_text or "").strip()
+                    n_ch = max(1, len(re.sub(r"\s+", "", txt)))
+                    bh_i = max(1, px_boxes[idx][3] - px_boxes[idx][1])
+                    max_rows = max(4.0, (bh_i - 8.0) / (est_fs * 1.15))
+                    weights.append(float(max(1, math.ceil(n_ch / max_rows))))
+
+                tot_w = sum(weights)
+                rem_span = avail_span - min_slot * len(ch)
+                proposed: List[List[int]] = []
+                cur_x = span_l
+                for k, idx in enumerate(ch):
+                    if k == len(ch) - 1:
+                        slot_x2 = span_r
+                    else:
+                        slot_w = min_slot + int(round(rem_span * (weights[k] / tot_w)))
+                        slot_x2 = cur_x + slot_w
+                    proposed.append([cur_x, px_boxes[idx][1], slot_x2, px_boxes[idx][3]])
+                    cur_x = slot_x2 + gap_px
+
+                # Ensure every rebalanced slot stays strictly inside the white bubble interior
+                # and does not collide with any external block
+                ch_set = set(ch)
+                collision = False
+                for p_box in proposed:
+                    px1, py1, px2, py2 = p_box
+                    if px2 <= px1 + 12:
+                        collision = True
+                        break
+                    sy1 = min(h - 1, max(0, py1 + int((py2 - py1) * 0.15)))
+                    sy2 = min(h, max(sy1 + 1, py2 - int((py2 - py1) * 0.15)))
+                    if not bool(comp[sy1:sy2, max(0, px1):min(w, px2)].all()):
+                        collision = True
+                        break
+                    for j, (ox1, oy1, ox2, oy2) in enumerate(px_boxes):
+                        if j in ch_set:
+                            continue
+                        if not (px2 <= ox1 - 4 or px1 >= ox2 + 4 or py2 <= oy1 - 4 or py1 >= oy2 + 4):
+                            collision = True
+                            break
+                    if collision:
+                        break
+                if not collision:
+                    for idx, p_box in zip(ch, proposed):
+                        px_boxes[idx] = p_box
+
+        for i, (nx1, ny1, nx2, ny2) in enumerate(px_boxes):
+            ox1, oy1, ox2, oy2 = orig_px_boxes[i]
+            if (nx1, ny1, nx2, ny2) != (ox1, oy1, ox2, oy2):
                 fx1 = max(0, int(round(nx1 / float(w) * w_orig)))
                 fy1 = max(0, int(round(ny1 / float(h) * h_orig)))
                 fx2 = min(w_orig, int(round(nx2 / float(w) * w_orig)))
                 fy2 = min(h_orig, int(round(ny2 / float(h) * h_orig)))
                 if fx2 > fx1 + 4 and fy2 > fy1 + 4:
                     expanded[i] = (fx1, fy1, fx2 - fx1, fy2 - fy1)
-        return expanded
+        return (expanded, sibling_groups) if return_groups else expanded
 
     def render_page(
         self,
@@ -1142,10 +1321,12 @@ class TypographyEngine:
         emphasis_font_cfg = str(getattr(cfg, "emphasis_font_family", "思源黑体特粗") or "").strip()
 
         # Safely expand tight dialogue boxes into enclosing white speech-bubble interiors
-        expanded_rects = (
-            self.expand_blocks_into_bubble_interior(erased_image, blocks)
-            if bool(cfg.auto_fit_font_size) else {}
-        )
+        if bool(cfg.auto_fit_font_size):
+            expanded_rects, bubble_sibling_groups = self.expand_blocks_into_bubble_interior(
+                erased_image, blocks, return_groups=True
+            )
+        else:
+            expanded_rects, bubble_sibling_groups = {}, []
 
         prepared_items: List[Dict[str, Any]] = []
         for blk_idx, block in enumerate(blocks):
@@ -1156,10 +1337,13 @@ class TypographyEngine:
             if is_block_ignored_onomatopoeia(block, cfg.onomatopoeia_mode):
                 continue
 
+            orig_x, orig_y, orig_w, orig_h = block.to_pixel_rect(w_img, h_img)
             if blk_idx in expanded_rects and block.font_size_override is None:
                 x, y, w, h = expanded_rects[blk_idx]
+                is_expanded = True
             else:
-                x, y, w, h = block.to_pixel_rect(w_img, h_img)
+                x, y, w, h = orig_x, orig_y, orig_w, orig_h
+                is_expanded = False
             if w <= 4 or h <= 4:
                 continue
 
@@ -1184,11 +1368,7 @@ class TypographyEngine:
                 if is_over_qr:
                     continue
 
-            effective_angle = block.get_effective_angle() if hasattr(block, "get_effective_angle") else (
-                block.angle_override if block.angle_override is not None else getattr(block, "angle", 0.0)
-            )
-            effective_angle = float(effective_angle or 0.0)
-            is_rotated = abs(effective_angle) >= 15.0
+            effective_angle, is_rotated = _resolve_block_rotation(block, float(orig_w), float(orig_h))
 
             cx = x + w / 2.0
             cy = y + h / 2.0
@@ -1239,7 +1419,7 @@ class TypographyEngine:
             orig_has_kana = any('\u3040' <= c <= '\u30ff' for c in orig_txt)
             orig_horiz_script = sum(1 for c in orig_txt if ('a' <= c <= 'z' or 'A' <= c <= 'Z' or '\uac00' <= c <= '\ud7af'))
             orig_is_horizontal_script = (orig_horiz_script >= 2 and orig_hanzi_kana <= max(1, int(orig_horiz_script * 0.1)))
-            eff_h, eff_w = (H, L) if is_rotated else (h, w)
+            eff_h, eff_w = (H, L) if is_rotated else (orig_h, orig_w)
             box_is_tall = eff_h > eff_w * 1.5
             orig_line_cnt = max(
                 int(getattr(block, "line_count", 1) or 1),
@@ -1290,13 +1470,15 @@ class TypographyEngine:
             )
 
             is_speaker_dialogue = (speaker_turn_count >= 2) or bool(SPEAKER_LINE_RE.match(render_text))
-            eff_bubble_shape = "caption" if is_speaker_dialogue else "rect"
+            eff_bubble_shape = "caption" if is_speaker_dialogue else ("expanded" if is_expanded else "rect")
             is_sfx = getattr(block, "type", BlockType.BUBBLE.value) == BlockType.ONOMATOPOEIA.value
             needs_auto_fit = (block.font_size_override is None) and bool(cfg.auto_fit_font_size)
+            src_box_w = float(L if is_rotated else orig_w)
+            src_box_h = float(H if is_rotated else orig_h)
             est_src_fs, raw_src_fs, is_anchor = (
                 _estimate_source_dialogue_size(
                     block=block, w_img=w_img, h_img=h_img,
-                    box_w=float(box_w_eff), box_h=float(box_h_eff),
+                    box_w=src_box_w, box_h=src_box_h,
                     is_vertical=is_vertical,
                     orig_is_horizontal_script=orig_is_horizontal_script,
                     hard_max=hard_max,
@@ -1305,6 +1487,7 @@ class TypographyEngine:
             )
 
             prepared_items.append({
+                "blk_idx": blk_idx,
                 "block": block,
                 "x": x, "y": y, "w": w, "h": h, "cx": cx, "cy": cy,
                 "box_w_eff": box_w_eff, "box_h_eff": box_h_eff,
@@ -1423,12 +1606,13 @@ class TypographyEngine:
             body_items = [it for it in prepared_items if it["is_body_tier"]]
             if len(body_items) >= 2:
                 body_sizes = [it["font_size"] for it in body_items]
-                # Exclude narrow/short single-line labels that are physically box-height clamped
-                # from dragging down roomy multi-line speech bubbles on the same page.
-                min_roomy_span = max(42.0, page_target_fs * 1.35)
+                # Exclude narrow/short single-column or single-line labels that are physically
+                # box-clamped from dragging down roomy multi-line speech bubbles on the same page.
+                min_roomy_h = max(42.0, page_target_fs * 1.35)
+                min_roomy_v = max(56.0, page_baseline_1x * 2.10)
                 roomy_sizes = [
                     it["font_size"] for it in body_items
-                    if (it["box_w_eff"] if it["is_vertical"] else it["box_h_eff"]) >= min_roomy_span
+                    if (it["box_w_eff"] >= min_roomy_v if it["is_vertical"] else it["box_h_eff"] >= min_roomy_h)
                 ]
                 med_body = float(np.median(roomy_sizes if len(roomy_sizes) >= 2 else body_sizes))
                 body_cap = med_body * 1.08
@@ -1446,6 +1630,33 @@ class TypographyEngine:
                                 bubble_shape=it["eff_bubble_shape"],
                                 min_font_size=eff_min,
                                 max_font_size=re_cap,
+                            )
+                            it["font_size"] = re_fit.optimal_font_size
+
+        # Harmonize font size across split vertical sibling columns inside the exact same white bubble
+        if bubble_sibling_groups:
+            item_by_idx = {it["blk_idx"]: it for it in prepared_items}
+            for grp in bubble_sibling_groups:
+                grp_items = [
+                    item_by_idx[i] for i in grp
+                    if i in item_by_idx
+                    and item_by_idx[i]["needs_auto_fit"]
+                    and item_by_idx[i]["emphasis_level"] <= 1
+                ]
+                if len(grp_items) >= 2:
+                    shared_fs = max(eff_min, min(it["font_size"] for it in grp_items))
+                    for it in grp_items:
+                        if it["font_size"] > shared_fs + 0.5:
+                            re_fit = self.auto_fit_engine.fit_text(
+                                text=it["render_text"],
+                                box_w=float(it["box_w_eff"]),
+                                box_h=float(it["box_h_eff"]),
+                                is_vertical=it["is_vertical"],
+                                evaluator=it["evaluator"],
+                                font_scale=1.0,
+                                bubble_shape=it["eff_bubble_shape"],
+                                min_font_size=eff_min,
+                                max_font_size=shared_fs,
                             )
                             it["font_size"] = re_fit.optimal_font_size
 

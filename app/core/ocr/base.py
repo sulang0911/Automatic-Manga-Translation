@@ -194,6 +194,11 @@ def estimate_line_height(box: Dict[str, Any], has_cjk: bool) -> float:
             est_lines = max(1.0, math.ceil(len(text) / chars_per_line))
             clamped_lines = max(est_lines, h / 45.0)
             return h / float(clamped_lines)
+    elif has_cjk and text and h >= 40.0:
+        cjk_len = sum(1 for ch in text if _is_cjk_char(ch))
+        if cjk_len >= 6 and cjk_len > max(4.0, (w / h) * 1.8):
+            est_lines = max(2.0, math.sqrt((cjk_len * h) / max(1.0, w)))
+            return h / float(est_lines)
 
     return h
 
@@ -201,8 +206,8 @@ def estimate_line_height(box: Dict[str, Any], has_cjk: bool) -> float:
 def compute_bubble_labels(image: Optional[np.ndarray]) -> Optional[np.ndarray]:
     """
     Computes connected-component labels for continuous light speech bubble closures.
-    Uses adaptive binary thresholding, morphological ellipse closing with (7, 7) kernel,
-    and watershed partitioning to prevent bridging adjacent bubbles across thin dark outlines.
+    Uses binary thresholding (>= 215) directly without morphological closing so thin
+    1-6px dark outlines separating touching adjacent bubbles remain strictly intact.
     Excludes large page backgrounds and margins spanning across the outer borders of the page.
     Returns an integer label matrix of shape (H, W), or None if image is None or invalid.
     """
@@ -211,13 +216,12 @@ def compute_bubble_labels(image: Optional[np.ndarray]) -> Optional[np.ndarray]:
     try:
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
         # In manga, dialogue bubbles typically have white/light interior (>= 215)
-        # surrounded by dark outlines.
+        # surrounded by dark outlines. Avoid morphological closing here because a
+        # (7, 7) closing kernel erases thin 1-6px dark outlines between touching
+        # bubbles and fuses them into one connected component; text strokes inside
+        # a bubble are interior islands that do not disconnect the white background.
         _, binary = cv2.threshold(gray, 215, 255, cv2.THRESH_BINARY)
-        # Morphological closing with (7, 7) ellipse kernel bridges text strokes inside the bubble
-        # while preserving thin dark boundary outlines between adjacent speech bubbles.
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-        closed = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
-        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(closed)
+        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(binary)
         if num_labels <= 1:
             return labels
 
@@ -304,7 +308,8 @@ def has_dark_boundary_barrier(
         lum2 = _box_lum(b2, x2_min, y2_min, x2_max, y2_max)
         if lum1 < 150.0 and lum2 < 150.0:
             # On dark/mid-tone scenes (e.g. CG comics), dark backgrounds aren't bubble borders,
-            # EXCEPT a bright white panel gutter/divider (>= 4 consecutive >= 225 samples) separating panels.
+            # EXCEPT a bright white panel gutter/divider (>= 4 consecutive >= 225 samples) separating panels,
+            # OR a continuous dark ink outline separating two mid-tone gray/screentone bubbles (lum >= 85).
             cx1 = (x1_min + x1_max) / 2.0
             cy1 = (y1_min + y1_max) / 2.0
             cx2 = (x2_min + x2_max) / 2.0
@@ -324,6 +329,29 @@ def has_dark_boundary_barrier(
                                 return True
                             continue
                     bright_run = 0
+            min_gray_lum = min(lum1, lum2)
+            if min_gray_lum >= 85.0:
+                dark_outline_thresh = min(55.0, min_gray_lum - 55.0)
+                if dark_outline_thresh >= 15.0:
+                    def _gray_strip_has_outline(strip_arr: np.ndarray, axis: int) -> bool:
+                        if strip_arr.size == 0 or float(strip_arr.min()) >= dark_outline_thresh:
+                            return False
+                        return float(np.mean(np.min(strip_arr, axis=axis) < dark_outline_thresh)) >= 0.70
+
+                    if y2_min > y1_max or y1_min > y2_max:
+                        ys, ye = (y1_max, y2_min) if y2_min > y1_max else (y2_max, y1_min)
+                        xs_g, xe_g = max(x1_min, x2_min), min(x1_max, x2_max)
+                        if xe_g <= xs_g:
+                            xs_g, xe_g = min(x1_min, x2_min), max(x1_max, x2_max)
+                        if ye > ys and xe_g > xs_g and _gray_strip_has_outline(gray[ys:ye, xs_g:xe_g], axis=0):
+                            return True
+                    if x2_min > x1_max or x1_min > x2_max:
+                        xs_g, xe_g = (x1_max, x2_min) if x2_min > x1_max else (x2_max, x1_min)
+                        ys, ye = max(y1_min, y2_min), min(y1_max, y2_max)
+                        if ye <= ys:
+                            ys, ye = min(y1_min, y2_min), max(y1_max, y2_max)
+                        if xe_g > xs_g and ye > ys and _gray_strip_has_outline(gray[ys:ye, xs_g:xe_g], axis=1):
+                            return True
             return False
 
         is_light_pair = (max(lum1, lum2) >= 190.0)
@@ -353,43 +381,27 @@ def has_dark_boundary_barrier(
         def _strip_has_dark_barrier(strip_arr: np.ndarray, axis: int) -> bool:
             if strip_arr.size == 0 or float(strip_arr.min()) >= luminance_threshold:
                 return False
-            if is_light_pair:
-                return True
-            # On non-white shaded/CG scenes, require a continuous dark border across >= 70% of columns/rows
+            # Require a meaningful dark border segment along the shared gap (35%+ on light bubbles,
+            # 70%+ on shaded CG scenes) so stray dakuten/corner ink dots never split one oval bubble.
             col_dark = np.min(strip_arr, axis=axis) < luminance_threshold
-            return (float(np.mean(col_dark)) >= 0.70)
+            thresh_frac = 0.35 if is_light_pair else 0.70
+            return float(np.mean(col_dark)) >= thresh_frac
 
-        if y2_min > y1_max:
-            y_start = y1_max
-            y_end = y2_min
-            x_start = max(x1_min, x2_min) if not is_light_pair else min(x1_min, x2_min)
-            x_end = min(x1_max, x2_max) if not is_light_pair else max(x1_max, x2_max)
-            if y_end > y_start and x_end > x_start:
-                if _strip_has_dark_barrier(gray[y_start:y_end, x_start:x_end], axis=0):
-                    return True
-        elif y1_min > y2_max:
-            y_start = y2_max
-            y_end = y1_min
-            x_start = max(x1_min, x2_min) if not is_light_pair else min(x1_min, x2_min)
-            x_end = min(x1_max, x2_max) if not is_light_pair else max(x1_max, x2_max)
+        if y2_min > y1_max or y1_min > y2_max:
+            y_start, y_end = (y1_max, y2_min) if y2_min > y1_max else (y2_max, y1_min)
+            x_start, x_end = max(x1_min, x2_min), min(x1_max, x2_max)
+            if x_end <= x_start:
+                x_start, x_end = min(x1_min, x2_min), max(x1_max, x2_max)
             if y_end > y_start and x_end > x_start:
                 if _strip_has_dark_barrier(gray[y_start:y_end, x_start:x_end], axis=0):
                     return True
 
         # Gap strip check for horizontally adjacent boxes
-        if x2_min > x1_max:
-            x_start = x1_max
-            x_end = x2_min
-            y_start = max(y1_min, y2_min) if not is_light_pair else min(y1_min, y2_min)
-            y_end = min(y1_max, y2_max) if not is_light_pair else max(y1_max, y2_max)
-            if x_end > x_start and y_end > y_start:
-                if _strip_has_dark_barrier(gray[y_start:y_end, x_start:x_end], axis=1):
-                    return True
-        elif x1_min > x2_max:
-            x_start = x2_max
-            x_end = x1_min
-            y_start = max(y1_min, y2_min) if not is_light_pair else min(y1_min, y2_min)
-            y_end = min(y1_max, y2_max) if not is_light_pair else max(y1_max, y2_max)
+        if x2_min > x1_max or x1_min > x2_max:
+            x_start, x_end = (x1_max, x2_min) if x2_min > x1_max else (x2_max, x1_min)
+            y_start, y_end = max(y1_min, y2_min), min(y1_max, y2_max)
+            if y_end <= y_start:
+                y_start, y_end = min(y1_min, y2_min), max(y1_max, y2_max)
             if x_end > x_start and y_end > y_start:
                 if _strip_has_dark_barrier(gray[y_start:y_end, x_start:x_end], axis=1):
                     return True
@@ -398,6 +410,119 @@ def has_dark_boundary_barrier(
     except Exception:
         return False
 
+
+
+def _has_bubble_waist_pinch(
+    bubble_labels: np.ndarray,
+    lbl: int,
+    x1_min: int,
+    y1_min: int,
+    x1_max: int,
+    y1_max: int,
+    x2_min: int,
+    y2_min: int,
+    x2_max: int,
+    y2_max: int,
+    is_norm: bool,
+) -> bool:
+    """
+    Detects whether two boxes sharing a single white connected component (`lbl`) actually sit
+    in separate lobes of a conjoined double/peanut speech bubble (连体气泡 / 葫芦气泡).
+    By Brunn-Minkowski convexity, the perpendicular cross-section width inside a single convex
+    bubble cannot pinch sharply below min(lobe1_width, lobe2_width), whereas a conjoined bubble's
+    neck constricts strongly (< 65% of the narrower lobe width) or exits the contour.
+    """
+    try:
+        H_lbl, W_lbl = bubble_labels.shape[:2]
+        if is_norm:
+            bx1 = (x1_min / 100.0) * W_lbl
+            by1 = (y1_min / 100.0) * H_lbl
+            bx1_e = (x1_max / 100.0) * W_lbl
+            by1_e = (y1_max / 100.0) * H_lbl
+            bx2 = (x2_min / 100.0) * W_lbl
+            by2 = (y2_min / 100.0) * H_lbl
+            bx2_e = (x2_max / 100.0) * W_lbl
+            by2_e = (y2_max / 100.0) * H_lbl
+        else:
+            bx1, by1, bx1_e, by1_e = float(x1_min), float(y1_min), float(x1_max), float(y1_max)
+            bx2, by2, bx2_e, by2_e = float(x2_min), float(y2_min), float(x2_max), float(y2_max)
+
+        cx1, cy1 = (bx1 + bx1_e) / 2.0, (by1 + by1_e) / 2.0
+        cx2, cy2 = (bx2 + bx2_e) / 2.0, (by2 + by2_e) / 2.0
+        dx, dy = cx2 - cx1, cy2 - cy1
+        dist = math.hypot(dx, dy)
+        if dist < 12.0:
+            return False
+
+        span = max(bx1_e - bx1, by1_e - by1, bx2_e - bx2, by2_e - by2, dist)
+        pad = int(round(span * 0.65)) + 16
+        rx0 = max(0, int(math.floor(min(bx1, bx2))) - pad)
+        ry0 = max(0, int(math.floor(min(by1, by2))) - pad)
+        rx1 = min(W_lbl, int(math.ceil(max(bx1_e, bx2_e))) + pad)
+        ry1 = min(H_lbl, int(math.ceil(max(by1_e, by2_e))) + pad)
+        if rx1 - rx0 < 8 or ry1 - ry0 < 8:
+            return False
+
+        sub = np.where(bubble_labels[ry0:ry1, rx0:rx1] == lbl, 255, 0).astype(np.uint8)
+        scale = 1.0
+        max_dim = max(sub.shape[0], sub.shape[1])
+        if max_dim > 400:
+            scale = 400.0 / float(max_dim)
+            new_w = max(8, int(round(sub.shape[1] * scale)))
+            new_h = max(8, int(round(sub.shape[0] * scale)))
+            sub = cv2.resize(sub, (new_w, new_h), interpolation=cv2.INTER_NEAREST)
+
+        contours, _ = cv2.findContours(sub, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not contours:
+            return False
+        filled = np.zeros_like(sub)
+        cv2.drawContours(filled, contours, -1, 255, thickness=cv2.FILLED)
+
+        fh, fw = filled.shape[:2]
+        q1x, q1y = (cx1 - rx0) * scale, (cy1 - ry0) * scale
+        q2x, q2y = (cx2 - rx0) * scale, (cy2 - ry0) * scale
+        qdx, qdy = q2x - q1x, q2y - q1y
+        qdist = math.hypot(qdx, qdy)
+        if qdist < 4.0:
+            return False
+
+        nx, ny = -qdy / qdist, qdx / qdist
+        max_scan = max(fh, fw)
+        widths = []
+        for t in np.linspace(0.0, 1.0, 25):
+            px = q1x + t * qdx
+            py = q1y + t * qdy
+            ix, iy = int(round(px)), int(round(py))
+            if not (0 <= iy < fh and 0 <= ix < fw) or filled[iy, ix] == 0:
+                widths.append(0.0)
+                continue
+            pos_s = 0
+            for s in range(1, max_scan):
+                sx = int(round(px + s * nx))
+                sy = int(round(py + s * ny))
+                if not (0 <= sy < fh and 0 <= sx < fw) or filled[sy, sx] == 0:
+                    break
+                pos_s = s
+            neg_s = 0
+            for s in range(1, max_scan):
+                sx = int(round(px - s * nx))
+                sy = int(round(py - s * ny))
+                if not (0 <= sy < fh and 0 <= sx < fw) or filled[sy, sx] == 0:
+                    break
+                neg_s = s
+            widths.append(float(pos_s + neg_s + 1))
+
+        w_lobe1 = float(np.median(widths[:4]))
+        w_lobe2 = float(np.median(widths[-4:]))
+        ref_w = min(w_lobe1, w_lobe2)
+        min_neck = float(np.min(widths[3:-3]))
+        if min_neck <= 0.0:
+            return True
+        if ref_w >= 8.0 and min_neck < 0.65 * ref_w:
+            return True
+        return False
+    except Exception:
+        return False
 
 
 def can_merge_pair(
@@ -653,8 +778,10 @@ def can_merge_pair(
             # White-stroked text on a dark background has < 35% light pixels and is NOT a white bubble closure!
             if patch.size > 0 and (pos.size / float(patch.size)) < 0.45:
                 return 0
-            if lbl == 0 and pos.size > 0:
-                lbl = int(np.bincount(pos).argmax())
+            if pos.size > 0:
+                # Always pick the dominant connected component inside the box patch so enclosed
+                # letter counters (e.g. 'O', '口') at the center pixel cannot hijack the bubble label.
+                return int(np.bincount(pos).argmax())
             return lbl
 
         lbl1 = _sample_label(x1_min, y1_min, x1_max, y1_max, mid_x1, mid_y1)
@@ -662,6 +789,16 @@ def can_merge_pair(
 
         if lbl1 > 0 and lbl2 > 0:
             if lbl1 == lbl2:
+                inter_area_pre = x_overlap * y_overlap
+                min_area_pre = min_w * min_h
+                is_nested_pre = (min_area_pre > 0 and (inter_area_pre / min_area_pre) >= 0.50)
+                if not is_nested_pre and _has_bubble_waist_pinch(
+                    bubble_labels, lbl1,
+                    x1_min, y1_min, x1_max, y1_max,
+                    x2_min, y2_min, x2_max, y2_max,
+                    is_norm=is_norm,
+                ):
+                    return False
                 same_bubble = True
             else:
                 # Distinct bubbles separated by borders: strictly reject merging
@@ -784,10 +921,73 @@ def can_merge_pair(
     is_stacked_multi1 = is_multiline_block1 or (not has_cjk and h1 > line_h1 * 1.45)
     is_stacked_multi2 = is_multiline_block2 or (not has_cjk and h2 > line_h2 * 1.45)
 
+    def _box_line_orient(bx: Dict[str, Any], bw: float, bh: float, is_cjk_blk: bool) -> str:
+        lns = bx.get("lines") or []
+        v_cnt, h_cnt = 0, 0
+        for ln in lns:
+            try:
+                pts_l = np.asarray(ln, dtype=np.float32)
+                if len(pts_l) >= 3:
+                    lw_l = float(np.max(pts_l[:, 0]) - np.min(pts_l[:, 0]))
+                    lh_l = float(np.max(pts_l[:, 1]) - np.min(pts_l[:, 1]))
+                    if lh_l >= lw_l * 1.25:
+                        v_cnt += 1
+                    elif lw_l >= lh_l * 1.25:
+                        h_cnt += 1
+            except Exception:
+                continue
+        if v_cnt > h_cnt:
+            return "vertical"
+        if h_cnt > v_cnt:
+            return "horizontal"
+        if is_cjk_blk:
+            txt_b = str(bx.get("text", "")).strip()
+            has_hangul_only = any('\uac00' <= c <= '\ud7af' for c in txt_b) and not any(
+                ('\u4e00' <= c <= '\u9fff') or ('\u3040' <= c <= '\u30ff') for c in txt_b
+            )
+            if not has_hangul_only and len(txt_b) >= 2:
+                if bh >= bw * 1.35:
+                    return "vertical"
+                if bw >= bh * 1.35:
+                    return "horizontal"
+        return "unknown"
+
+    def _est_vert_cols(bx: Dict[str, Any], bw: float, bh: float) -> int:
+        txt_b = str(bx.get("text", "")).strip()
+        c = max(1, int(bx.get("line_count", 1) or 1), len(bx.get("lines", []) or []), len(txt_b.splitlines()))
+        if c == 1 and bh > 0 and bw > 0 and not (bw >= bh * 1.35):
+            cjk_len = sum(1 for ch in txt_b if _is_cjk_char(ch))
+            if cjk_len >= 6 and cjk_len > max(4.0, (bh / bw) * 1.8):
+                est_k = max(2, int(round(math.sqrt((cjk_len * bw) / max(1.0, bh)))))
+                c = max(c, est_k)
+        return c
+
+    def _is_hangul_only(txt_b: str) -> bool:
+        return any('\uac00' <= c <= '\ud7af' for c in txt_b) and not any(
+            ('\u4e00' <= c <= '\u9fff') or ('\u3040' <= c <= '\u30ff') for c in txt_b
+        )
+
+    is_cjk1 = _is_cjk_block(str(b1.get("text", "")))
+    is_cjk2 = _is_cjk_block(str(b2.get("text", "")))
+    is_ko1 = _is_hangul_only(str(b1.get("text", "")))
+    is_ko2 = _is_hangul_only(str(b2.get("text", "")))
+    orient1 = _box_line_orient(b1, w1, h1, is_cjk1)
+    orient2 = _box_line_orient(b2, w2, h2, is_cjk2)
+    cols1 = _est_vert_cols(b1, w1, h1) if (has_cjk and not is_ko1) else 1
+    cols2 = _est_vert_cols(b2, w2, h2) if (has_cjk and not is_ko2) else 1
+    is_vert_cjk1 = has_cjk and not is_ko1 and (
+        orient1 == "vertical"
+        or (orient1 != "horizontal" and cols1 >= 2 and "\n" not in str(b1.get("text", "")) and h1 >= w1 * 0.70)
+    )
+    is_vert_cjk2 = has_cjk and not is_ko2 and (
+        orient2 == "vertical"
+        or (orient2 != "horizontal" and cols2 >= 2 and "\n" not in str(b2.get("text", "")) and h2 >= w2 * 0.70)
+    )
+
     # Criterion 2: Same-line fragments (horizontal text collinear fragments / words)
     # Reject horizontally separated multi-line columns (e.g. side-by-side comic panels)
     # and scale word-gap tolerance by single-line height instead of full block height.
-    is_not_vert_columns = not (has_cjk and h1 >= w1 * 1.20 and h2 >= w2 * 1.20)
+    is_not_vert_columns = not (is_vert_cjk1 or is_vert_cjk2 or (has_cjk and h1 >= w1 * 1.20 and h2 >= w2 * 1.20))
     allow_same_line = is_not_vert_columns and not (
         (is_stacked_multi1 or is_stacked_multi2)
         and (not same_bubble or x_gap > 0 or abs(y1_min - y2_min) > max_line_h * 0.70)
@@ -812,8 +1012,9 @@ def can_merge_pair(
                 if x_gap <= max_word_gap:
                     return True
 
-    # Criterion 3: Same-column fragments (vertical text collinear fragments, CJK only)
-    if has_cjk:
+    # Criterion 3: Same-column fragments (single-column vertical text collinear fragments, CJK only)
+    # Never fire on already multi-column vertical bubbles (stacked multi-column bubbles are distinct).
+    if has_cjk and cols1 == 1 and cols2 == 1 and orient1 != "horizontal" and orient2 != "horizontal":
         is_not_horiz_lines = not (w1 >= h1 * 1.35 and w2 >= h2 * 1.35)
         if is_not_horiz_lines and (min_w / max_w) >= 0.40:
             if (x_overlap_ratio >= 0.45 or abs(mid_x1 - mid_x2) <= max_w * 0.40):
@@ -840,9 +1041,11 @@ def can_merge_pair(
         else:
             is_incompatible_multiline = True
 
-    is_horiz_candidate = ((not has_cjk) or (h1 <= w1 * 1.50 and h2 <= w2 * 1.50) or (
-        max(w1, w2) >= max_line_h * 1.5
-    )) and not is_incompatible_multiline
+    is_horiz_candidate = (
+        (not has_cjk)
+        or (h1 <= w1 * 1.50 and h2 <= w2 * 1.50)
+        or (max(w1, w2) >= max_line_h * 1.5)
+    ) and not is_incompatible_multiline and not (is_vert_cjk1 or is_vert_cjk2)
     if is_horiz_candidate and (min_line_h / max_line_h) >= 0.30:
         if y1_min <= y2_min:
             t_ymin, t_ymax = y1_min, y1_max
@@ -897,22 +1100,27 @@ def can_merge_pair(
                     return True
 
     # Criterion 5: Vertical multi-column text (columns side-by-side in same bubble, CJK only)
-    if has_cjk:
-        cols1 = max(1, len(str(b1.get("text", "")).splitlines()))
-        cols2 = max(1, len(str(b2.get("text", "")).splitlines()))
+    if has_cjk and orient1 != "horizontal" and orient2 != "horizontal":
         col_w1 = w1 / float(cols1)
         col_w2 = w2 / float(cols2)
         min_col_w = min(col_w1, col_w2)
         max_col_w = max(col_w1, col_w2)
 
-        is_multicolumn1 = (len(str(b1.get("text", "")).splitlines()) > 1 or len(b1.get("lines", [])) > 1)
-        is_multicolumn2 = (len(str(b2.get("text", "")).splitlines()) > 1 or len(b2.get("lines", [])) > 1)
+        is_multicolumn1 = cols1 > 1
+        is_multicolumn2 = cols2 > 1
         is_incompatible_multicolumn = False
-        if (is_multicolumn1 or is_multicolumn2) and not same_bubble:
-            if is_multicolumn1 and is_multicolumn2 and (min_h / max_h >= 0.75) and abs(y1_min - y2_min) <= max(16, int(0.15 * max_h)):
-                is_incompatible_multicolumn = False
-            else:
+        if is_multicolumn1 and is_multicolumn2:
+            # Two already-complete multi-column vertical blocks (e.g. separate CTD bubbles)
+            # must only merge if tightly height- and top-aligned on the exact same horizontal row.
+            aligned_multi = (
+                (min_h / max_h >= 0.75)
+                and (y_overlap_ratio >= 0.65)
+                and abs(y1_min - y2_min) <= max(16, int(0.18 * max_h))
+            )
+            if not aligned_multi:
                 is_incompatible_multicolumn = True
+        elif (is_multicolumn1 or is_multicolumn2) and not same_bubble:
+            is_incompatible_multicolumn = True
 
         is_vert_candidate = (
             not (w1 >= h1 * 1.50 and w2 >= h2 * 1.50)
@@ -938,7 +1146,11 @@ def can_merge_pair(
                     x_gap_ok = x_overlap_len <= max(6, int((0.70 if same_bubble else 0.50) * est_col_w))
                 else:
                     is_coord_only_default = (image is None and bubble_labels is None and not adaptive_spacing)
-                    if not is_coord_only_default:
+                    if is_multicolumn1 and is_multicolumn2:
+                        col_gap_mult = 0.85 if same_bubble else 0.55
+                    elif is_multicolumn1 or is_multicolumn2:
+                        col_gap_mult = 1.25 if same_bubble else 0.70
+                    elif not is_coord_only_default:
                         if same_bubble:
                             col_gap_mult = 2.0
                         elif adaptive_spacing:
@@ -952,14 +1164,21 @@ def can_merge_pair(
                     x_gap_ok = curr_x_gap <= max_col_gap
 
                 if x_gap_ok:
-                    y_aligned = (
-                        (y_overlap_ratio >= 0.35 and abs(mid_y1 - mid_y2) <= max_h * 0.65)
-                        or (y_overlap > 0 and (y_overlap / max_h >= 0.30 or y_overlap / min_h >= 0.50))
-                        or (y_overlap > 0 and abs(y1_min - y2_min) <= max_w * 2.0)
-                        or (abs(y1_min - y2_min) <= max(12, int(0.20 * max_h)) and y_overlap > 0)
-                        or (abs(y1_max - y2_max) <= max(12, int(0.20 * max_h)) and y_overlap > 0)
-                        or (same_bubble and (y_overlap > 0 or abs(mid_y1 - mid_y2) <= max_h * 0.60))
-                    )
+                    if is_multicolumn1 or is_multicolumn2:
+                        y_aligned = (
+                            y_overlap > 0
+                            and (y_overlap_ratio >= 0.50)
+                            and (abs(mid_y1 - mid_y2) <= max_h * 0.35 or abs(y1_min - y2_min) <= max(12, int(0.20 * max_h)))
+                        )
+                    else:
+                        y_aligned = (
+                            (y_overlap_ratio >= 0.35 and abs(mid_y1 - mid_y2) <= max_h * 0.65)
+                            or (y_overlap > 0 and (y_overlap / max_h >= 0.30 or y_overlap / min_h >= 0.50))
+                            or (y_overlap > 0 and abs(y1_min - y2_min) <= max_col_w * 2.0)
+                            or (abs(y1_min - y2_min) <= max(12, int(0.20 * max_h)) and y_overlap > 0)
+                            or (abs(y1_max - y2_max) <= max(12, int(0.20 * max_h)) and y_overlap > 0)
+                            or (same_bubble and y_overlap > 0 and abs(mid_y1 - mid_y2) <= max_h * 0.55)
+                        )
                     if y_aligned:
                         return True
 

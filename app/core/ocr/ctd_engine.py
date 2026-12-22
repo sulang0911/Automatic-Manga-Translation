@@ -91,6 +91,28 @@ def _has_dark_boundary_barrier_lines(
                 if strip.size > 0 and bool(np.any(np.mean(strip < luminance_threshold, axis=1) > 0.35)):
                     return True
 
+        # Symmetric horizontal gap strip check for side-by-side vertical columns
+        ov_y_start = max(0, int(round(max(y1_min, y2_min))))
+        ov_y_end = min(h_img_loc, int(round(min(y1_max, y2_max))))
+        if ov_y_end <= ov_y_start:
+            ov_y_start = max(0, int(round(min(y1_min, y2_min))))
+            ov_y_end = min(h_img_loc, int(round(max(y1_max, y2_max))))
+
+        if x2_min > x1_max:
+            x_start = max(0, int(round(x1_max)))
+            x_end = min(w_img_loc, int(round(x2_min)))
+            if x_end > x_start and ov_y_end > ov_y_start:
+                strip = gray[ov_y_start:ov_y_end, x_start:x_end]
+                if strip.size > 0 and bool(np.any(np.mean(strip < luminance_threshold, axis=0) > 0.35)):
+                    return True
+        elif x1_min > x2_max:
+            x_start = max(0, int(round(x2_max)))
+            x_end = min(w_img_loc, int(round(x1_min)))
+            if x_end > x_start and ov_y_end > ov_y_start:
+                strip = gray[ov_y_start:ov_y_end, x_start:x_end]
+                if strip.size > 0 and bool(np.any(np.mean(strip < luminance_threshold, axis=0) > 0.35)):
+                    return True
+
         # Ray-casting between centroids
         cx1, cy1 = float(a1[:, 0].mean()), float(a1[:, 1].mean())
         cx2, cy2 = float(a2[:, 0].mean()), float(a2[:, 1].mean())
@@ -141,7 +163,19 @@ def _cluster_lines_by_angle(lines_list: List[Any], img_src: Optional[np.ndarray]
             continue
 
         c_ang = cluster_angles[c_idx]
-        is_vertical = abs(c_ang) > 45.0
+        # Upright vertical Japanese columns have horizontal top/bottom edges so calculate_polygon_angle
+        # returns 0.0; inspect actual line polygon aspect ratios in addition to angle.
+        v_geom, h_geom = 0, 0
+        for ln in cl_lines:
+            la = np.asarray(ln, dtype=np.float32)
+            if len(la) >= 3:
+                lw_i = float(la[:, 0].max() - la[:, 0].min())
+                lh_i = float(la[:, 1].max() - la[:, 1].min())
+                if lh_i >= lw_i * 1.25:
+                    v_geom += 1
+                elif lw_i >= lh_i * 1.25:
+                    h_geom += 1
+        is_vertical = (abs(c_ang) > 45.0) or (v_geom > h_geom)
 
         if not is_vertical:
             sorted_lines = sorted(cl_lines, key=lambda ln: np.asarray(ln, dtype=np.float32)[:, 1].min())
@@ -155,7 +189,7 @@ def _cluster_lines_by_angle(lines_list: List[Any], img_src: Optional[np.ndarray]
                 avg_h = (p_h + c_h) / 2.0
                 y_gap = c_arr[:, 1].min() - p_arr[:, 1].max()
                 has_barrier = _has_dark_boundary_barrier_lines(img_src, prev_ln, ln) if img_src is not None else False
-                should_split = (y_gap > max(20, int(1.2 * avg_h))) or (has_barrier and y_gap > 10)
+                should_split = (y_gap > max(20, int(1.2 * avg_h))) or (has_barrier and y_gap > 2)
                 if should_split:
                     final_groups.append(cur_group)
                     cur_group = [ln]
@@ -164,25 +198,52 @@ def _cluster_lines_by_angle(lines_list: List[Any], img_src: Optional[np.ndarray]
             if cur_group:
                 final_groups.append(cur_group)
         else:
+            # Connected-component clustering over vertical columns handles both side-by-side
+            # AND vertically-stacked/diagonal adjacent vertical bubbles without interleaving.
             sorted_lines = sorted(cl_lines, key=lambda ln: -np.asarray(ln, dtype=np.float32)[:, 0].max())
-            cur_group = [sorted_lines[0]]
-            for ln in sorted_lines[1:]:
-                prev_ln = cur_group[-1]
-                p_arr = np.asarray(prev_ln, dtype=np.float32)
-                c_arr = np.asarray(ln, dtype=np.float32)
-                p_w = p_arr[:, 0].max() - p_arr[:, 0].min()
-                c_w = c_arr[:, 0].max() - c_arr[:, 0].min()
-                avg_w = (p_w + c_w) / 2.0
-                x_gap = p_arr[:, 0].min() - c_arr[:, 0].max()
-                has_barrier = _has_dark_boundary_barrier_lines(img_src, prev_ln, ln) if img_src is not None else False
-                should_split = (x_gap > max(20, int(1.2 * avg_w))) or (has_barrier and x_gap > 10)
-                if should_split:
-                    final_groups.append(cur_group)
-                    cur_group = [ln]
-                else:
-                    cur_group.append(ln)
-            if cur_group:
-                final_groups.append(cur_group)
+            m = len(sorted_lines)
+            bounds = []
+            for ln in sorted_lines:
+                arr = np.asarray(ln, dtype=np.float32)
+                x0, x1 = float(arr[:, 0].min()), float(arr[:, 0].max())
+                y0, y1 = float(arr[:, 1].min()), float(arr[:, 1].max())
+                bounds.append((x0, y0, x1, y1, max(1.0, x1 - x0), max(1.0, y1 - y0)))
+            adj_v = [[] for _ in range(m)]
+            for i in range(m):
+                x1_0, y1_0, x1_1, y1_1, w_i, _ = bounds[i]
+                for j in range(i + 1, m):
+                    x2_0, y2_0, x2_1, y2_1, w_j, _ = bounds[j]
+                    avg_w = (w_i + w_j) / 2.0
+                    x_gap = max(0.0, max(x1_0, x2_0) - min(x1_1, x2_1))
+                    y_gap = max(0.0, max(y1_0, y2_0) - min(y1_1, y2_1))
+                    x_ov = max(0.0, min(x1_1, x2_1) - max(x1_0, x2_0))
+                    y_ov = max(0.0, min(y1_1, y2_1) - max(y1_0, y2_0))
+                    side_by_side = (y_ov > 0.0) and (x_gap <= max(20.0, 1.2 * avg_w))
+                    same_col_frag = (x_ov >= 0.40 * min(w_i, w_j)) and (y_gap <= max(20.0, 1.2 * avg_w))
+                    if not (side_by_side or same_col_frag):
+                        continue
+                    if img_src is not None and (x_gap > 2.0 or y_gap > 2.0):
+                        if _has_dark_boundary_barrier_lines(img_src, sorted_lines[i], sorted_lines[j]):
+                            continue
+                    adj_v[i].append(j)
+                    adj_v[j].append(i)
+
+            seen_v = [False] * m
+            for i in range(m):
+                if seen_v[i]:
+                    continue
+                comp_idx = []
+                q = [i]
+                seen_v[i] = True
+                while q:
+                    cur = q.pop(0)
+                    comp_idx.append(cur)
+                    for nb in adj_v[cur]:
+                        if not seen_v[nb]:
+                            seen_v[nb] = True
+                            q.append(nb)
+                comp_idx.sort()
+                final_groups.append([sorted_lines[k] for k in comp_idx])
 
     return final_groups
 

@@ -367,6 +367,8 @@ def post_process_translated_text(
     tgt_l = (target_lang or "").lower()
     if tgt_l and any(k in tgt_l for k in ("简", "chs", "zh-cn", "zh_cn", "ch_sim")):
         t = normalize_to_simplified_chinese(t)
+    from app.core.models import dedup_exact_double_phrase
+    t = dedup_exact_double_phrase(t)
     t, _ = format_speaker_dialogue(t, original_text)
     return t.strip()
 

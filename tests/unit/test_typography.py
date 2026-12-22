@@ -817,3 +817,135 @@ def test_resolution_adaptive_font_ceiling_and_dynamic_emphasis_impact(monkeypatc
     )
     eng.render_page(bg, blocks, cfg_off)
     assert all(ff == "华康方圆体W7" for ff, _ in recorded_draws)
+
+
+def test_expanded_bubble_uses_original_rect_for_emphasis_and_symmetric_vertical_padding():
+    """
+    Regression test for pages 10 & 12 sizing bugs:
+    1. Expanding a tight box into a roomy white oval must NOT inflate source size estimation
+       or falsely trigger Level 1/2 emphasis heavy font.
+    2. Narrow vertical Japanese boxes must receive compact symmetric padding (matching horizontal).
+    3. 1-char square punctuation boxes (e.g. '？') must ignore spurious 45-deg angles and not
+       fall back to res_cap for emphasis.
+    """
+    import cv2
+    from app.core.typography.auto_fit import AutoFitEngine
+    from app.core.typography.engine import _estimate_source_dialogue_size, _resolve_block_rotation
+
+    # 1. Symmetric compact padding on narrow vertical boxes & minimal padding on expanded bubbles
+    af = AutoFitEngine()
+    px_v, py_v = af.calculate_padding(45.0, 170.0, bubble_shape="rect")
+    assert px_v <= 3.0 and py_v <= 7.0
+    px_e, py_e = af.calculate_padding(120.0, 190.0, bubble_shape="expanded")
+    assert px_e <= 6.0 and py_e <= 6.0
+
+    # 2. 1-char square punctuation box ignores spurious 45-deg detector angle & estimates real box size
+    q_blk = TranslationBlock(
+        id="q1", xmin=63.5, ymin=64.0, xmax=66.0, ymax=66.1,
+        original_text="？", translated_text="？",
+        line_count=1, direction=TextDirection.VERTICAL.value, angle=45.0,
+    )
+    ang, is_rot = _resolve_block_rotation(q_blk, 26.0, 31.0)
+    assert is_rot is False and ang == 0.0
+    est_q, raw_q, _ = _estimate_source_dialogue_size(q_blk, 1062, 1500, 26.0, 31.0, True, False, 72.0)
+    assert raw_q < 25.0  # Must reflect 26x31 box (~22px), NOT res_cap (47.8px)
+
+    # 3. Calm bubbles inside roomy white ovals must NOT switch to emphasis heavy font after expansion
+    page = np.full((1500, 1062, 3), 60, dtype=np.uint8)
+    for cx, cy in [(230, 200), (530, 200), (830, 200)]:
+        cv2.ellipse(page, (cx, cy), (95, 130), 0, 0, 360, (255, 255, 255), -1)
+        cv2.ellipse(page, (cx, cy), (95, 130), 0, 0, 360, (0, 0, 0), 3)
+    blocks = [
+        TranslationBlock(
+            id="b1", xmin=19.2, ymin=7.5, xmax=24.2, ymax=19.0,
+            original_text="イきたい♥エッチしたい．．．",
+            translated_text="好想高潮♥好想做爱……",
+            line_count=2, direction=TextDirection.VERTICAL.value,
+        ),
+        TranslationBlock(
+            id="b2", xmin=47.5, ymin=7.5, xmax=52.5, ymax=19.0,
+            original_text="今日はいい天気ですね",
+            translated_text="今天天气真不错呀",
+            line_count=2, direction=TextDirection.VERTICAL.value,
+        ),
+        TranslationBlock(
+            id="b3", xmin=75.5, ymin=7.5, xmax=80.5, ymax=19.0,
+            original_text="ゆっくり休んでね",
+            translated_text="好好休息一下哦",
+            line_count=2, direction=TextDirection.VERTICAL.value,
+        ),
+    ]
+    eng = TypographyEngine()
+    used_fonts = []
+    orig_gf = eng.get_font
+
+    def spy_gf(ff, sz):
+        used_fonts.append(ff)
+        return orig_gf(ff, sz)
+
+    eng.get_font = spy_gf
+    eng.render_page(
+        page, blocks,
+        StyleConfig(font_family="华康方圆体W7", font_size_scale=1.15, auto_emphasis_style=True, emphasis_font_family="思源黑体特粗"),
+    )
+    assert all(ff == "华康方圆体W7" for ff in used_fonts)
+
+
+def test_split_vertical_siblings_expand_rebalance_and_harmonize_font_size():
+    """
+    Two adjacent vertical columns inside one white narration box must expand into their open sides
+    (per-side sibling clamping), rebalance horizontal width proportionally, and render at matching font size.
+    """
+    import cv2
+
+    page = np.full((1200, 900, 3), 70, dtype=np.uint8)
+    # Single white rectangular narration box: x=260..430 (170px), y=200..460 (260px)
+    cv2.rectangle(page, (260, 200), (430, 460), (255, 255, 255), -1)
+    cv2.rectangle(page, (260, 200), (430, 460), (0, 0, 0), 3)
+
+    # Right column (short 5 chars, wider OCR box) + Left column (long 10 chars, narrow 20px sliver)
+    b_right = TranslationBlock.from_pixel_box(
+        xmin=335, ymin=230, xmax=387, ymax=410, img_width=900, img_height=1200,
+        original_text="こんなに\nやましい", translated_text="我居然会有",
+        direction=TextDirection.VERTICAL.value,
+    )
+    b_right.line_count = 2
+    b_left = TranslationBlock.from_pixel_box(
+        xmin=310, ymin=230, xmax=330, ymax=410, img_width=900, img_height=1200,
+        original_text="いるなんて…！", translated_text="这么下流的想法……！",
+        direction=TextDirection.VERTICAL.value,
+    )
+    b_left.line_count = 1
+
+    eng = TypographyEngine()
+    exp, groups = eng.expand_blocks_into_bubble_interior(page, [b_right, b_left], return_groups=True)
+    assert 0 in exp and 1 in exp
+    assert len(groups) == 1 and set(groups[0]) == {0, 1}
+    # Narrow left sliver must expand substantially beyond its tight 20px OCR box and never overlap right sibling
+    rx, _, rw, _ = exp[0]
+    lx, _, lw, _ = exp[1]
+    assert lw >= 45
+    assert lx + lw <= rx
+
+    drawn_sizes = {}
+    orig_compute = eng.vertical_layout.compute_layout
+
+    def spy_compute(text, font_size, *args, **kwargs):
+        drawn_sizes[text] = float(font_size)
+        return orig_compute(text, font_size, *args, **kwargs)
+
+    eng.vertical_layout.compute_layout = spy_compute
+    eng.render_page(page, [b_right, b_left], StyleConfig(font_family="华康方圆体W7", font_size_scale=1.15))
+    assert abs(drawn_sizes["我居然会有"] - drawn_sizes["这么下流的想法……！"]) <= 0.6
+    assert drawn_sizes["这么下流的想法……！"] >= 20.0
+
+
+def test_dedup_exact_double_phrase_and_post_process():
+    from app.core.models import collapse_ocr_repetitions, dedup_exact_double_phrase
+    from app.core.pipeline.utils import post_process_translated_text
+
+    assert dedup_exact_double_phrase("刚才没能高潮，所以更加……刚才没能高潮，所以更加……") == "刚才没能高潮，所以更加……"
+    assert collapse_ocr_repetitions("さっきイケなかったから余計に…さっきイケなかったから余計に…") == "さっきイケなかったから余計に…"
+    assert post_process_translated_text("好开心……好开心……", "うれしい…うれしい…", target_lang="简体中文") == "好开心……好开心……"  # short 5-char half preserved
+    assert post_process_translated_text("我就已经很开心了。我就已经很开心了。", target_lang="简体中文") == "我就已经很开心了。"
+    assert dedup_exact_double_phrase("啊——啊——啊——啊————") == "啊——啊——啊——啊————"

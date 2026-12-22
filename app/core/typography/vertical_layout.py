@@ -273,7 +273,10 @@ class VerticalLayoutEngine:
         processed = self._preprocess_vertical_text(text)
 
         char_step = font_size * self.char_spacing_ratio
-        max_chars_per_col = max(1, int(max_height / char_step))
+        if max_height >= font_size and char_step > 1e-6:
+            max_chars_per_col = max(1, 1 + int((max_height - font_size) / char_step))
+        else:
+            max_chars_per_col = 1
 
         columns: List[List[str]] = []
         paragraphs = processed.split("\n")

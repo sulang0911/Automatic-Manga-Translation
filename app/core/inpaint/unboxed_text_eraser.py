@@ -29,6 +29,45 @@ def _parse_block_coordinates(block: Any, w_img: int, h_img: int) -> Optional[np.
     return np.array(poly, dtype=np.int32)
 
 
+def _is_enclosed_in_speech_bubble(
+    image: np.ndarray,
+    px_min: int,
+    py_min: int,
+    px_max: int,
+    py_max: int,
+    med_lum: float,
+) -> bool:
+    """
+    Returns True when a margin-positioned block with uniform interior sits inside an
+    enclosed speech bubble outline (bounded on opposite sides or >= 3 cardinal sides by
+    contrasting border ink), rather than sitting freely in an open page margin.
+    """
+    h_img, w_img = image.shape[:2]
+    bw = max(1, px_max - px_min)
+    bh = max(1, py_max - py_min)
+    if med_lum > 210.0:
+        is_ink = lambda arr: bool(np.any(arr < 110))
+    elif med_lum < 45.0:
+        is_ink = lambda arr: bool(np.any(arr > 180))
+    else:
+        return False
+
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    reach_x = max(45, min(140, int(round(max(bw, bh) * 0.85))))
+    reach_y = max(45, min(140, int(round(max(bw, bh) * 0.85))))
+    cy = max(0, min(h_img - 1, (py_min + py_max) // 2))
+    cx = max(0, min(w_img - 1, (px_min + px_max) // 2))
+    half_y = max(2, min(12, bh // 4))
+    half_x = max(2, min(12, bw // 4))
+
+    hit_left = px_min > 0 and is_ink(gray[max(0, cy - half_y):min(h_img, cy + half_y + 1), max(0, px_min - reach_x):px_min])
+    hit_right = px_max < w_img and is_ink(gray[max(0, cy - half_y):min(h_img, cy + half_y + 1), px_max:min(w_img, px_max + reach_x)])
+    hit_top = py_min > 0 and is_ink(gray[max(0, py_min - reach_y):py_min, max(0, cx - half_x):min(w_img, cx + half_x + 1)])
+    hit_bot = py_max < h_img and is_ink(gray[py_max:min(h_img, py_max + reach_y), max(0, cx - half_x):min(w_img, cx + half_x + 1)])
+
+    return (hit_left and hit_right) or (hit_top and hit_bot) or (sum((hit_left, hit_right, hit_top, hit_bot)) >= 3)
+
+
 def is_unboxed_text_block(block: Any, image: Optional[np.ndarray] = None) -> bool:
     """
     Determines whether a block represents text without an explicit speech bubble or text box.
@@ -58,7 +97,7 @@ def is_unboxed_text_block(block: Any, image: Optional[np.ndarray] = None) -> boo
             is_top_margin = py_max <= 0.16 * h_img
             is_bottom_margin = py_min >= 0.88 * h_img
             is_side_margin = (px_max <= 0.08 * w_img) or (px_min >= 0.92 * w_img)
-            is_extreme_aspect = (aspect >= 4.0) or (aspect <= 0.15)
+            is_extreme_aspect = (aspect >= 4.0) or (aspect <= 0.08)
 
             if is_top_margin or is_bottom_margin or is_side_margin or is_extreme_aspect:
                 pad = 4
@@ -73,7 +112,8 @@ def is_unboxed_text_block(block: Any, image: Optional[np.ndarray] = None) -> boo
                         clean_perim = perim[np.abs(perim - med) < 35]
                         std = float(np.std(clean_perim)) if len(clean_perim) > 4 else float(np.std(perim))
                         if std < 25.0 or med > 225 or med < 40:
-                            return True
+                            if not _is_enclosed_in_speech_bubble(image, px_min, py_min, px_max, py_max, med):
+                                return True
 
     return False
 
@@ -254,14 +294,19 @@ def erase_unboxed_text_block(
         if (not is_uniform and crop.ndim == 3)
         else None
     )
-    coherent_mask = (
+    coherent_res = (
         extract_coherent_bubble_text_mask(
             image, crop, exp_x_min, exp_y_min, exp_x_max, exp_y_max,
             tuple(bg_color), stroked_mask_in_crop=stroked_mask, threshold=25,
+            return_details=True,
         )
         if (not is_uniform and crop.ndim == 3)
         else None
     )
+    coherent_mask = coherent_res[0] if coherent_res is not None else None
+    coh_bgr = list(coherent_res[1]) if coherent_res is not None else bg_color
+    coh_border_arcs = coherent_res[2] if coherent_res is not None else None
+    coh_flat_solid = bool(coherent_res[3]) if coherent_res is not None else False
 
     if stroked_mask is not None and coherent_mask is None:
         dilated_mask = stroked_mask
@@ -276,21 +321,53 @@ def erase_unboxed_text_block(
             thresh_val = 18 if is_uniform else 25
             _, thresh = cv2.threshold(diff, thresh_val, 255, cv2.THRESH_BINARY)
 
+        # Drop exterior border-touching long arcs/panel frames lying strictly outside the core OCR box
+        # so curved speech bubble outlines are never wiped out while overhanging letters still erase cleanly.
+        border_protect = np.zeros_like(thresh)
+        if is_uniform and np.any(thresh):
+            ch_t, cw_t = thresh.shape[:2]
+            cx0 = max(0, (px_min - exp_x_min) - 2)
+            cy0 = max(0, (py_min - exp_y_min) - 2)
+            cx1 = min(cw_t, (px_max - exp_x_min) + 2)
+            cy1 = min(ch_t, (py_max - exp_y_min) + 2)
+            n_cc, cc_lbl, cc_stats, _ = cv2.connectedComponentsWithStats(thresh)
+            for cid in range(1, n_cc):
+                lx, ly, lw_c, lh_c, _ = [int(v) for v in cc_stats[cid]]
+                t_lr = (lx == 0 or lx + lw_c >= cw_t)
+                t_tb = (ly == 0 or ly + lh_c >= ch_t)
+                is_border_arc = (
+                    (t_lr and lh_c >= ch_t * 0.55)
+                    or (t_tb and lw_c >= cw_t * 0.55)
+                    or (t_lr and t_tb and max(lw_c, lh_c) >= min(cw_t, ch_t) * 0.35)
+                )
+                if not is_border_arc:
+                    continue
+                comp = (cc_lbl == cid)
+                if not np.any(comp[cy0:cy1, cx0:cx1]):
+                    thresh[comp] = 0
+                    border_protect[comp] = 255
+
         dil_size = max(min_dilation, int(round(char_dim * 0.12)))
         dil_size = max(2, min(dil_size, 8))
+        if coherent_mask is not None:
+            dil_size = min(dil_size, 3 if (coh_border_arcs is not None and np.any(coh_border_arcs)) else 4)
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dil_size * 2 + 1, dil_size * 2 + 1))
         dilated_mask = cv2.dilate(thresh, kernel)
+        if np.any(border_protect):
+            dilated_mask[border_protect > 0] = 0
+        if coh_border_arcs is not None and np.any(coh_border_arcs):
+            dilated_mask[coh_border_arcs > 0] = 0
 
     qr_crop = None
     if qr_mask is not None:
         qr_crop = qr_mask[exp_y_min:exp_y_max, exp_x_min:exp_x_max]
 
-    if is_uniform:
+    if is_uniform or coh_flat_solid:
         out_img = image.copy()
         fill_mask = (dilated_mask > 0)
         if qr_crop is not None:
             fill_mask = fill_mask & (qr_crop == 0)
-        crop[fill_mask] = bg_color
+        crop[fill_mask] = coh_bgr if coh_flat_solid else bg_color
         out_img[exp_y_min:exp_y_max, exp_x_min:exp_x_max] = crop
         return out_img, None
     else:

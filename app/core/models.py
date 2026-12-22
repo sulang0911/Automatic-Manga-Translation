@@ -17,11 +17,24 @@ _RE_OCR_RUNAWAY_DIGITS = re.compile(r"(\d)\1{11,}")
 _RE_OCR_RUNAWAY_PHRASE = re.compile(r"([^\d\s]{2,4}?)\1{4,}")
 
 
+def dedup_exact_double_phrase(text: str) -> str:
+    """Collapses exact whole-string 2x phrase echoes (e.g. Manga-OCR / LLM doubling a full clause)."""
+    s = (text or "").strip()
+    if len(s) < 12:
+        return text or ""
+    m = re.fullmatch(r"(.{6,}?)\s*\1", s)
+    if m:
+        half = m.group(1).strip()
+        if len(set(re.sub(r"\s+", "", half))) >= 4:
+            return half
+    return text or ""
+
+
 def collapse_ocr_repetitions(text: str) -> str:
     """
     Collapses decoder-runaway character/phrase loops produced by seq2seq OCR engines
-    (e.g. Manga-OCR emitting 300x 'あ', 'ー', '．', or 'えへ' loops) while preserving
-    legitimate expressive manga elongations (up to 5x) and numeric figures.
+    (e.g. Manga-OCR emitting 300x 'あ', 'ー', '．', or 'えへ' loops, or doubling an entire bubble)
+    while preserving legitimate expressive manga elongations (up to 5x) and numeric figures.
     """
     if not text:
         return ""
@@ -30,6 +43,7 @@ def collapse_ocr_repetitions(text: str) -> str:
     s = _RE_OCR_RUNAWAY_CHAR.sub(r"\1\1\1", s)
     s = _RE_OCR_RUNAWAY_DIGITS.sub(r"\1\1\1", s)
     s = _RE_OCR_RUNAWAY_PHRASE.sub(r"\1\1", s)
+    s = dedup_exact_double_phrase(s)
     return s
 
 
