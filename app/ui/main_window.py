@@ -26,6 +26,7 @@ from app.core.undo_manager import UndoManager, PageSnapshot, are_blocks_equal
 from app.core.pipeline.exporter import MangaExporter
 from app.core.pipeline.utils import (
     extract_onomatopoeia_mode,
+    extract_skip_interjections,
     partition_render_blocks,
     prepare_render_base,
 )
@@ -113,7 +114,10 @@ class _ChapterArchiveExportWorker(QThread):
                 c_blocks = full_c.get("blocks", [])
                 eff_cfg = item.get("style") or full_c.get("page_style") or self.config
                 onoma_mode = extract_onomatopoeia_mode(eff_cfg)
-                render_blocks, ignored_blocks = partition_render_blocks(c_blocks, onoma_mode)
+                skip_interj = extract_skip_interjections(eff_cfg)
+                render_blocks, ignored_blocks = partition_render_blocks(
+                    c_blocks, onoma_mode, skip_interjections=skip_interj
+                )
                 orig_cv = safe_cv2_imread(img_path) if (ignored_blocks and full_c.get("erased_img") is not None) else None
                 render_base = prepare_render_base(base_bg, orig_cv, render_blocks, ignored_blocks)
                 rendered = typo_eng.render_translations(render_base, render_blocks, eff_cfg)
@@ -1221,7 +1225,8 @@ class MainWindow(QMainWindow):
                                     bubble_dilation=bubble_dil,
                                     onomatopoeia_dilation=onoma_dil,
                                     feather_radius=feather_rad,
-                                    onomatopoeia_mode=onoma_mode
+                                    onomatopoeia_mode=onoma_mode,
+                                    skip_interjections=extract_skip_interjections(page_style),
                                 )
                                 cache_mgr.save_page_cache(path, erased_img=erased)
                             except Exception as e:
@@ -1233,7 +1238,9 @@ class MainWindow(QMainWindow):
                         for b in blocks
                     ]
                     try:
-                        render_blocks, ignored_blocks = partition_render_blocks(model_blocks, onoma_mode)
+                        render_blocks, ignored_blocks = partition_render_blocks(
+                            model_blocks, onoma_mode, skip_interjections=extract_skip_interjections(page_style)
+                        )
                         if ignored_blocks and erased is not None and cv_img is None:
                             cv_img = safe_cv2_imread(path)
                             if cv_img is not None:
@@ -1822,7 +1829,9 @@ class MainWindow(QMainWindow):
             b if isinstance(b, TranslationBlock) else TranslationBlock.from_dict(b)
             for b in blocks
         ]
-        model_blocks, ignored_blocks = partition_render_blocks(all_model_blocks, onoma_mode)
+        model_blocks, ignored_blocks = partition_render_blocks(
+            all_model_blocks, onoma_mode, skip_interjections=extract_skip_interjections(page_style)
+        )
 
         orig_for_ignore = orig_cv_for_color
         if ignored_blocks and orig_for_ignore is None and path and os.path.exists(path):
@@ -2306,7 +2315,9 @@ class MainWindow(QMainWindow):
             
             effective_style = item.get("style") or self.config.style
             onoma_mode = extract_onomatopoeia_mode(effective_style)
-            render_blocks, ignored_blocks = partition_render_blocks(model_blocks, onoma_mode)
+            render_blocks, ignored_blocks = partition_render_blocks(
+                model_blocks, onoma_mode, skip_interjections=extract_skip_interjections(effective_style)
+            )
             if ignored_blocks and orig_item_cv is None and erased_img is not None:
                 orig_item_cv = safe_cv2_imread(path)
             render_base = prepare_render_base(erased_img, orig_item_cv, render_blocks, ignored_blocks)
@@ -2386,7 +2397,9 @@ class MainWindow(QMainWindow):
         
         style_to_use = page_style if page_style is not None else self.config.style
         onoma_mode = extract_onomatopoeia_mode(style_to_use)
-        render_blocks, ignored_blocks = partition_render_blocks(model_blocks, onoma_mode)
+        render_blocks, ignored_blocks = partition_render_blocks(
+            model_blocks, onoma_mode, skip_interjections=extract_skip_interjections(style_to_use)
+        )
         render_base = prepare_render_base(erased_img, orig_single_cv, render_blocks, ignored_blocks)
 
         try:

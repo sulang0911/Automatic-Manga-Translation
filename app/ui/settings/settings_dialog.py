@@ -368,6 +368,13 @@ class SettingsDialog(QDialog):
         self.recog_onoma_cb.setChecked(getattr(self.config.ocr, "recognize_onomatopoeia", False))
         box_layout.addWidget(self.recog_onoma_cb)
 
+        self.skip_interjections_cb = QCheckBox("仅翻译对话，跳过纯语气词 (默认开启，如单字语气词/喘息+符号)")
+        self.skip_interjections_cb.setChecked(bool(getattr(self.config.style, "skip_interjections", True)))
+        self.skip_interjections_cb.setToolTip(
+            "开启后，纯语气词（如 啊/嗯/哈/咦/……/！？ 等单个语气字或语气词加标点符号）将跳过不翻译也不抹除，仅翻译正常对话；取消勾选则全部翻译。"
+        )
+        box_layout.addWidget(self.skip_interjections_cb)
+
         max_font_row = QHBoxLayout()
         max_font_lbl = QLabel("跳过超大字体阈值 (占页宽 %, 0=不跳过):")
         max_font_row.addWidget(max_font_lbl, 1)
@@ -984,6 +991,7 @@ class SettingsDialog(QDialog):
         self.config.style.auto_stroke_width = self.typo_auto_stroke_w_cb.isChecked()
         self.config.style.bg_color_mode = self.typo_bg_mode.currentData()
         self.config.style.onomatopoeia_mode = self.typo_onoma_combo.currentData()
+        self.config.style.skip_interjections = self.skip_interjections_cb.isChecked()
 
         # Export & cache
         self.config.style.export_compressed = self.compress_cb.isChecked()

@@ -71,14 +71,15 @@ class TranslationEngine:
         blocks: List[Dict[str, Any]],
         progress_callback=None,
         onomatopoeia_mode: str = "normal",
+        skip_interjections: bool = False,
     ) -> List[Dict[str, Any]]:
         if not blocks:
             return []
 
-        from app.core.pipeline.utils import is_block_ignored_onomatopoeia
+        from app.core.pipeline.utils import is_block_ignored_interjection, is_block_ignored_onomatopoeia
         active_blocks: List[Dict[str, Any]] = []
         for b in blocks:
-            if is_block_ignored_onomatopoeia(b, onomatopoeia_mode):
+            if is_block_ignored_onomatopoeia(b, onomatopoeia_mode) or is_block_ignored_interjection(b, skip_interjections):
                 if isinstance(b, dict):
                     b["translated_text"] = ""
                 else:
@@ -91,7 +92,7 @@ class TranslationEngine:
 
         def _clear_ignored_onomatopoeia():
             for b in blocks:
-                if is_block_ignored_onomatopoeia(b, onomatopoeia_mode):
+                if is_block_ignored_onomatopoeia(b, onomatopoeia_mode) or is_block_ignored_interjection(b, skip_interjections):
                     if isinstance(b, dict):
                         b["translated_text"] = ""
                     else:

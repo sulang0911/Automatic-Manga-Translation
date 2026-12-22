@@ -192,7 +192,8 @@ class InpaintEngine:
                 qr_mask: Optional[np.ndarray] = None,
                 manual_mask: Optional[np.ndarray] = None,
                 onomatopoeia_mode: str = "normal",
-                max_font_size_pct: float = 0.0, **kwargs) -> np.ndarray:
+                max_font_size_pct: float = 0.0,
+                skip_interjections: bool = False, **kwargs) -> np.ndarray:
         if image is None or image.size == 0 or not blocks:
             return image.copy() if image is not None else None
 
@@ -230,6 +231,12 @@ class InpaintEngine:
             # Only skip if explicitly configured to ignore onomatopoeia AND not forced to erase AND has no translation
             if block_type == "onomatopoeia" and onomatopoeia_mode == "ignore" and not erase_override and not has_trans:
                 continue
+
+            # Skip pure interjections/symbols when skip_interjections is active (unless force_erase=True)
+            if skip_interjections and not erase_override:
+                from app.core.pipeline.utils import is_block_ignored_interjection
+                if is_block_ignored_interjection(block, skip_interjections):
+                    continue
 
             # Skip oversized display/title/SFX lettering so original artwork stays intact
             if max_font_size_pct > 0.0 and not erase_override:

@@ -388,6 +388,12 @@ class SettingsDialog(QDialog):
         self.onoma_mode_combo.addItems(["正常消除并翻译 (Normal)", "半透明艺术保留 (Transparent)", "跳过不处理 (Ignore)"])
         layout.addWidget(self.onoma_mode_combo)
 
+        self.skip_interjections_cb = QCheckBox("仅翻译对话，跳过纯语气词 (默认开启，如单字语气词/喘息+符号)")
+        self.skip_interjections_cb.setToolTip(
+            "开启后，纯语气词（如 啊/嗯/哈/咦/……/！？ 等）将跳过不翻译也不抹除，取消勾选则全部翻译。"
+        )
+        layout.addWidget(self.skip_interjections_cb)
+
         # Default export directory
         layout.addWidget(QLabel("默认导出文件夹:"))
         export_row = QHBoxLayout()
@@ -462,6 +468,7 @@ class SettingsDialog(QDialog):
             self.onoma_mode_combo.setCurrentIndex(2)
         else:
             self.onoma_mode_combo.setCurrentIndex(0)
+        self.skip_interjections_cb.setChecked(bool(cfg.get("skip_interjections", True)))
         self.export_dir_input.setText(cfg.get("recent_export_dir", ""))
 
     def _run_connection_test(self):
@@ -544,6 +551,7 @@ class SettingsDialog(QDialog):
             "onomatopoeia_dilation": self.onoma_dil_spin.value(),
             "feather_radius": self.feather_spin.value(),
             "onomatopoeia_mode": onoma_map[self.onoma_mode_combo.currentIndex()],
+            "skip_interjections": self.skip_interjections_cb.isChecked(),
             "recent_export_dir": self.export_dir_input.text().strip()
         }
         self.config_manager.update(updates)

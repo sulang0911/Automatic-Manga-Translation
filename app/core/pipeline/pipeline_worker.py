@@ -143,12 +143,15 @@ class PipelineWorker(QThread):
             from app.core.pipeline.utils import (
                 extract_max_ocr_font_size_pct,
                 extract_onomatopoeia_mode,
+                extract_skip_interjections,
                 heal_mislabeled_onomatopoeia_blocks,
+                is_block_ignored_interjection,
                 is_block_ignored_onomatopoeia,
                 partition_render_blocks,
                 prepare_render_base,
             )
             onoma_mode = extract_onomatopoeia_mode(self.config)
+            skip_interj = extract_skip_interjections(self.config)
             max_font_pct = extract_max_ocr_font_size_pct(self.config)
 
             if blocks:
@@ -162,6 +165,7 @@ class PipelineWorker(QThread):
                     bool((getattr(b, "original_text", "") if hasattr(b, "original_text") else b.get("original_text", "")).strip())
                     and not (getattr(b, "translated_text", "") if hasattr(b, "translated_text") else b.get("translated_text", ""))
                     and not is_block_ignored_onomatopoeia(b, onoma_mode)
+                    and not is_block_ignored_interjection(b, skip_interj)
                     for b in (blocks or [])
                 )
             ):
@@ -215,6 +219,7 @@ class PipelineWorker(QThread):
                     target_lang=target_lang,
                     progress_callback=trans_cb,
                     onomatopoeia_mode=onoma_mode,
+                    skip_interjections=skip_interj,
                 )
                 if auto_save:
                     cache_mgr.save_page_cache(self.image_path, blocks=blocks)
@@ -246,6 +251,7 @@ class PipelineWorker(QThread):
                     manual_mask=self.manual_mask,
                     onomatopoeia_mode=onoma_mode,
                     max_font_size_pct=max_font_pct,
+                    skip_interjections=skip_interj,
                 )
                 if auto_save:
                     cache_mgr.save_page_cache(self.image_path, erased_img=erased_img, blocks=blocks)
@@ -270,7 +276,8 @@ class PipelineWorker(QThread):
             base_bg = erased_img if erased_img is not None else original_img
             bh_bg, bw_bg = base_bg.shape[:2] if base_bg is not None else (0, 0)
             render_blocks, ignored_blocks = partition_render_blocks(
-                blocks, onoma_mode, max_font_size_pct=max_font_pct, img_w=bw_bg, img_h=bh_bg
+                blocks, onoma_mode, max_font_size_pct=max_font_pct, img_w=bw_bg, img_h=bh_bg,
+                skip_interjections=skip_interj,
             )
             render_base = prepare_render_base(base_bg, original_img, render_blocks, ignored_blocks)
             translated_img = typo_eng.render_translations(render_base, render_blocks, self.config)

@@ -132,6 +132,7 @@ class TranslationManager:
         target_lang: str = "简体中文",
         progress_callback: Optional[Callable[[int, str], None]] = None,
         onomatopoeia_mode: str = "normal",
+        skip_interjections: bool = False,
     ) -> List[Any]:
         """Unified translation entry point with format conversion and fallback handling."""
         provider = self.get_active_provider()
@@ -179,11 +180,15 @@ class TranslationManager:
             except Exception:
                 pass
 
-        # Separate blocks with actual text (and non-ignored onomatopoeia) from skipped blocks
-        from app.core.pipeline.utils import is_block_ignored_onomatopoeia
+        # Separate blocks with actual text (and non-ignored onomatopoeia / interjections) from skipped blocks
+        from app.core.pipeline.utils import is_block_ignored_interjection, is_block_ignored_onomatopoeia
         active_blocks: List[TranslationBlock] = []
         for b in tb_blocks:
-            if not (b.original_text and b.original_text.strip()) or is_block_ignored_onomatopoeia(b, onomatopoeia_mode):
+            if (
+                not (b.original_text and b.original_text.strip())
+                or is_block_ignored_onomatopoeia(b, onomatopoeia_mode)
+                or is_block_ignored_interjection(b, skip_interjections)
+            ):
                 b.translated_text = ""
             else:
                 active_blocks.append(b)
@@ -191,7 +196,7 @@ class TranslationManager:
         def _finalize_blocks(result_blocks: List[TranslationBlock]) -> List[Any]:
             from app.core.pipeline.utils import post_process_translated_text
             for rb in result_blocks:
-                if is_block_ignored_onomatopoeia(rb, onomatopoeia_mode):
+                if is_block_ignored_onomatopoeia(rb, onomatopoeia_mode) or is_block_ignored_interjection(rb, skip_interjections):
                     rb.translated_text = ""
                 elif rb.translated_text:
                     rb.translated_text = post_process_translated_text(
@@ -631,6 +636,7 @@ class TranslationManager:
         max_pages_per_batch: int = 4,
         max_chars_per_batch: int = 600,
         progress_callback: Optional[Callable[[int, str], None]] = None,
+        skip_interjections: bool = False,
     ) -> List[List[Any]]:
         """
         Translates multiple consecutive pages while batching adjacent pages into shared LLM
@@ -648,11 +654,12 @@ class TranslationManager:
                     target_lang=target_lang,
                     progress_callback=progress_callback,
                     onomatopoeia_mode=onomatopoeia_mode,
+                    skip_interjections=skip_interjections,
                 )
             ]
 
         provider = self.get_active_provider()
-        from app.core.pipeline.utils import is_block_ignored_onomatopoeia
+        from app.core.pipeline.utils import is_block_ignored_interjection, is_block_ignored_onomatopoeia
         from app.core.translation.prompt_templates import normalize_source_lang
 
         reading_mode = "manga_rtl"
@@ -691,7 +698,11 @@ class TranslationManager:
 
             active_blocks: List[TranslationBlock] = []
             for b in tb_blocks:
-                if not (b.original_text and b.original_text.strip()) or is_block_ignored_onomatopoeia(b, onomatopoeia_mode):
+                if (
+                    not (b.original_text and b.original_text.strip())
+                    or is_block_ignored_onomatopoeia(b, onomatopoeia_mode)
+                    or is_block_ignored_interjection(b, skip_interjections)
+                ):
                     b.translated_text = ""
                 else:
                     active_blocks.append(b)
@@ -762,6 +773,7 @@ class TranslationManager:
                         target_lang=target_lang,
                         progress_callback=progress_callback,
                         onomatopoeia_mode=onomatopoeia_mode,
+                        skip_interjections=skip_interjections,
                     )
                     rec["tb_blocks"] = res
                     continue
@@ -836,7 +848,7 @@ class TranslationManager:
         for rec in page_records:
             tb_blocks = rec["tb_blocks"]
             for rb in tb_blocks:
-                if is_block_ignored_onomatopoeia(rb, onomatopoeia_mode):
+                if is_block_ignored_onomatopoeia(rb, onomatopoeia_mode) or is_block_ignored_interjection(rb, skip_interjections):
                     rb.translated_text = ""
                 elif rb.translated_text:
                     rb.translated_text = post_process_translated_text(

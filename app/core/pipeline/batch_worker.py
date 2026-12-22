@@ -137,6 +137,7 @@ class BatchWorker(QThread):
                 from app.core.pipeline.utils import (
                     extract_max_ocr_font_size_pct,
                     extract_onomatopoeia_mode,
+                    extract_skip_interjections,
                     heal_mislabeled_onomatopoeia_blocks,
                     is_block_ignored_onomatopoeia,
                     partition_render_blocks,
@@ -145,10 +146,12 @@ class BatchWorker(QThread):
                 c_blocks = full_c.get("blocks", [])
                 eff_cfg = item.get("style") or full_c.get("page_style") or self.config
                 onoma_mode = extract_onomatopoeia_mode(eff_cfg)
+                skip_interj = extract_skip_interjections(eff_cfg)
                 max_font_pct = extract_max_ocr_font_size_pct(self.config)
                 bh_bg, bw_bg = base_bg.shape[:2]
                 render_blocks, ignored_blocks = partition_render_blocks(
-                    c_blocks, onoma_mode, max_font_size_pct=max_font_pct, img_w=bw_bg, img_h=bh_bg
+                    c_blocks, onoma_mode, max_font_size_pct=max_font_pct, img_w=bw_bg, img_h=bh_bg,
+                    skip_interjections=skip_interj,
                 )
                 orig_for_restore = safe_cv2_imread(img_path) if (ignored_blocks and has_erased_bg) else None
                 render_base = prepare_render_base(base_bg, orig_for_restore, render_blocks, ignored_blocks)
@@ -361,7 +364,9 @@ class BatchWorker(QThread):
         from app.core.pipeline.utils import (
             extract_max_ocr_font_size_pct,
             extract_onomatopoeia_mode,
+            extract_skip_interjections,
             heal_mislabeled_onomatopoeia_blocks,
+            is_block_ignored_interjection,
             is_block_ignored_onomatopoeia,
             is_block_oversized_font,
             partition_render_blocks,
@@ -376,13 +381,13 @@ class BatchWorker(QThread):
             is_done_st = str(item_d.get("status", "")).lower() in ("completed", "done")
             return is_done_st or cache_mgr.is_fully_translated(img_p)
 
-        def _active_stats(blks: List[Any], mode: str) -> Tuple[int, int]:
+        def _active_stats(blks: List[Any], mode: str, skip_interj: bool = True) -> Tuple[int, int]:
             cnt = 0
             chars = 0
             for b in (blks or []):
                 txt = (getattr(b, "original_text", "") if hasattr(b, "original_text") else b.get("original_text", "")) or ""
                 txt = txt.strip()
-                if txt and not is_block_ignored_onomatopoeia(b, mode):
+                if txt and not is_block_ignored_onomatopoeia(b, mode) and not is_block_ignored_interjection(b, skip_interj):
                     cnt += 1
                     chars += len(txt)
             return cnt, chars
@@ -428,8 +433,9 @@ class BatchWorker(QThread):
 
             eff_cfg = item_p.get("style") or cached_style or self.config
             onoma_m = extract_onomatopoeia_mode(eff_cfg)
+            skip_interj = extract_skip_interjections(eff_cfg)
             prev_ign = [
-                is_block_ignored_onomatopoeia(b, onoma_m)
+                is_block_ignored_onomatopoeia(b, onoma_m) or is_block_ignored_interjection(b, skip_interj)
                 for b in cached_blks
             ] if reuse_ocr and cached_blks else []
 
@@ -457,6 +463,7 @@ class BatchWorker(QThread):
                 needs_tr = any(
                     bool((getattr(b, "original_text", "") if hasattr(b, "original_text") else b.get("original_text", "")).strip())
                     and not is_block_ignored_onomatopoeia(b, onoma_m)
+                    and not is_block_ignored_interjection(b, skip_interj)
                     for b in blks
                 ) if blks else False
             else:
@@ -464,10 +471,11 @@ class BatchWorker(QThread):
                     bool((getattr(b, "original_text", "") if hasattr(b, "original_text") else b.get("original_text", "")).strip())
                     and not (getattr(b, "translated_text", "") if hasattr(b, "translated_text") else b.get("translated_text", ""))
                     and not is_block_ignored_onomatopoeia(b, onoma_m)
+                    and not is_block_ignored_interjection(b, skip_interj)
                     for b in blks
                 ) if blks else False
 
-            act_cnt, act_chars = _active_stats(blks, onoma_m) if needs_tr else (0, 0)
+            act_cnt, act_chars = _active_stats(blks, onoma_m, skip_interj) if needs_tr else (0, 0)
             return {
                 "idx": idx_p,
                 "item": item_p,
@@ -479,6 +487,7 @@ class BatchWorker(QThread):
                 "cache_status": cache_st,
                 "eff_render_cfg": eff_cfg,
                 "onoma_mode": onoma_m,
+                "skip_interj": skip_interj,
                 "prev_ignored": prev_ign,
                 "blocks": blks,
                 "needs_translation": needs_tr,
@@ -501,12 +510,13 @@ class BatchWorker(QThread):
             try:
                 blks = entry["blocks"]
                 onoma_m = entry["onoma_mode"]
+                skip_interj = entry.get("skip_interj", True)
                 prev_ign = entry["prev_ignored"]
                 cache_st = entry["cache_status"]
                 eff_cfg = entry["eff_render_cfg"]
 
                 newly_activated = bool(prev_ign) and len(prev_ign) == len(blks) and any(
-                    was_ign and not is_block_ignored_onomatopoeia(b, onoma_m)
+                    was_ign and not (is_block_ignored_onomatopoeia(b, onoma_m) or is_block_ignored_interjection(b, skip_interj))
                     for was_ign, b in zip(prev_ign, blks)
                 )
 
@@ -528,6 +538,7 @@ class BatchWorker(QThread):
                         feather_radius=self.config.get("feather_radius", 4),
                         onomatopoeia_mode=onoma_m,
                         max_font_size_pct=extract_max_ocr_font_size_pct(self.config),
+                        skip_interjections=skip_interj,
                     )
                     if auto_save:
                         cache_mgr.save_page_cache(img_path_p, erased_img=erased_img, blocks=blks)
@@ -547,6 +558,7 @@ class BatchWorker(QThread):
                     blks, onoma_m,
                     max_font_size_pct=extract_max_ocr_font_size_pct(self.config),
                     img_w=bw_bg, img_h=bh_bg,
+                    skip_interjections=skip_interj,
                 )
                 if ignored_blocks and orig_img is None:
                     orig_img = safe_cv2_imread(img_path_p)
@@ -723,10 +735,14 @@ class BatchWorker(QThread):
                     and bool(getattr(type(mgr), "SUPPORTS_PAGE_BATCHING", False))
                 )
                 if can_batch_pages:
-                    # Group contiguous pages sharing the same onomatopoeia mode
+                    # Group contiguous pages sharing the same onomatopoeia & interjection skip mode
                     mode_groups: List[List[Dict[str, Any]]] = []
                     for ent in trans_entries:
-                        if not mode_groups or mode_groups[-1][0]["onoma_mode"] != ent["onoma_mode"]:
+                        if (
+                            not mode_groups
+                            or mode_groups[-1][0]["onoma_mode"] != ent["onoma_mode"]
+                            or mode_groups[-1][0]["skip_interj"] != ent["skip_interj"]
+                        ):
                             mode_groups.append([ent])
                         else:
                             mode_groups[-1].append(ent)
@@ -749,6 +765,7 @@ class BatchWorker(QThread):
                                     max_blocks_per_batch=batch_max_blocks,
                                     max_pages_per_batch=batch_pages,
                                     max_chars_per_batch=batch_max_chars,
+                                    skip_interjections=first_e["skip_interj"],
                                 )
                                 for ent, translated_blks in zip(sub, res_pages):
                                     ent["blocks"] = translated_blks
@@ -769,6 +786,7 @@ class BatchWorker(QThread):
                                     source_lang=source_lang,
                                     target_lang=target_lang,
                                     onomatopoeia_mode=ent["onoma_mode"],
+                                    skip_interjections=ent["skip_interj"],
                                 )
                                 if auto_save:
                                     cache_mgr.save_page_cache(ent["img_path"], blocks=ent["blocks"])
@@ -790,6 +808,7 @@ class BatchWorker(QThread):
                                 source_lang=source_lang,
                                 target_lang=target_lang,
                                 onomatopoeia_mode=ent["onoma_mode"],
+                                skip_interjections=ent["skip_interj"],
                             )
                             if auto_save:
                                 cache_mgr.save_page_cache(ent["img_path"], blocks=ent["blocks"])

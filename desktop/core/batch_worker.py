@@ -131,10 +131,12 @@ class BatchWorker(QThread):
 
                 from app.core.pipeline.utils import (
                     extract_onomatopoeia_mode,
+                    extract_skip_interjections,
                     partition_render_blocks,
                     prepare_render_base,
                 )
                 onoma_mode = extract_onomatopoeia_mode(self.config)
+                skip_interj = extract_skip_interjections(self.config)
 
                 # OCR
                 self.sig_batch_progress.emit(idx + 1, total, filename, 30, "正在识别文字...")
@@ -143,7 +145,9 @@ class BatchWorker(QThread):
 
                 # Translate before Inpaint so LLM-classified onomatopoeia stays un-erased when ignored
                 self.sig_batch_progress.emit(idx + 1, total, filename, 55, "正在大模型翻译...")
-                blocks = trans_eng.translate_blocks(blocks, onomatopoeia_mode=onoma_mode)
+                blocks = trans_eng.translate_blocks(
+                    blocks, onomatopoeia_mode=onoma_mode, skip_interjections=skip_interj
+                )
 
                 # Inpaint
                 self.sig_batch_progress.emit(idx + 1, total, filename, 75, "正在消除背景...")
@@ -152,14 +156,17 @@ class BatchWorker(QThread):
                     bubble_dilation=self.config.get("bubble_dilation", 3),
                     onomatopoeia_dilation=self.config.get("onomatopoeia_dilation", 6),
                     feather_radius=self.config.get("feather_radius", 4),
-                    onomatopoeia_mode=onoma_mode
+                    onomatopoeia_mode=onoma_mode,
+                    skip_interjections=skip_interj,
                 )
                 cleanup_gpu_memory(trim_ram=True)
 
                 # Render
                 self.sig_batch_progress.emit(idx + 1, total, filename, 90, "正在生成排版...")
                 base_bg = erased_img if erased_img is not None else original_img
-                render_blocks, ignored_blocks = partition_render_blocks(blocks, onoma_mode)
+                render_blocks, ignored_blocks = partition_render_blocks(
+                    blocks, onoma_mode, skip_interjections=skip_interj
+                )
                 render_base = prepare_render_base(base_bg, original_img, render_blocks, ignored_blocks)
                 translated_img = typo_eng.render_translations(render_base, render_blocks, self.config)
                 original_img = None

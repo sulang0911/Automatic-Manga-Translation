@@ -283,6 +283,10 @@ class PageStyleDialog(QDialog):
         row_onoma.addWidget(self.onoma_mode_combo, 1)
         box_color_layout.addLayout(row_onoma)
 
+        self.skip_interjections_cb = QCheckBox("仅翻译对话，跳过纯语气词 (默认开启)", box_color)
+        self.skip_interjections_cb.setToolTip("勾选后跳过纯语气词/喘息及纯标点框，不翻译也不抹除。")
+        box_color_layout.addWidget(self.skip_interjections_cb)
+
         form_layout.addWidget(box_color)
         form_layout.addStretch()
 
@@ -366,6 +370,7 @@ class PageStyleDialog(QDialog):
         elif onoma_val == OnomatopoeiaMode.IGNORE.value:
             o_idx = 2
         self.onoma_mode_combo.setCurrentIndex(o_idx)
+        self.skip_interjections_cb.setChecked(bool(getattr(cfg, "skip_interjections", True)))
 
         self._on_override_toggled(self.override_cb.isChecked())
 
@@ -383,6 +388,7 @@ class PageStyleDialog(QDialog):
         self.auto_stroke_w_cb.setEnabled(checked and self.stroke_mode_combo.currentIndex() != 2)
         self.bg_mode_combo.setEnabled(checked)
         self.onoma_mode_combo.setEnabled(checked)
+        self.skip_interjections_cb.setEnabled(checked)
 
     def _on_scale_changed(self, val: int):
         scale = val / 10.0
@@ -450,6 +456,7 @@ class PageStyleDialog(QDialog):
                 stroke_color=getattr(self.page_style, 'stroke_color', '#FFFFFF'),
                 bg_color_mode=self.bg_mode_combo.currentData(),
                 onomatopoeia_mode=self.onoma_mode_combo.currentData() or OnomatopoeiaMode.NORMAL.value,
+                skip_interjections=self.skip_interjections_cb.isChecked(),
             )
         self.sig_applied.emit(self.applied_style)
         self.accept()

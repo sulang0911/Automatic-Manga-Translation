@@ -522,19 +522,193 @@ def is_block_ignored_onomatopoeia(block: Any, onomatopoeia_mode: str = "normal")
     return btype == "onomatopoeia" and not force_erase
 
 
+DEFAULT_SKIP_INTERJECTIONS = True
+
+# Separators / non-lexical symbols (deliberately excludes Japanese 'ー' so kana elongations
+# inside real words like 'えーっと' or 'だめー' stay attached to their token).
+_INTERJ_SEP_RE = re.compile(
+    r'[\s\.,、。，．…・!！?？~～〜―—\-♥♡❤💕♪♫★☆◆◇○●◎△▲□■※'
+    r'「」『』（）()【】\[\]<>＜＞〈〉《》"\'“”‘’*+/:;]+'
+)
+_JA_SMALL_VOWEL_MAP = str.maketrans("ぁぃぅぇぉゃゅょゎ", "あいうえおやゆよわ")
+_JA_SINGLE_INTERJ = frozenset(
+    "あいうえおんはひふへほわやぐくちけげぎぷぶぽぱぴびばべぼむぬよぞざじずど"
+)
+_JA_MULTI_INTERJ = frozenset({
+    "はあ", "はふ", "はう", "はひ", "はへ", "はん", "はわ",
+    "ふう", "ふあ", "ふえ", "ふお", "ふは", "ふひ", "ふん", "ふわ",
+    "ひい", "ひあ", "ひう", "ひえ", "ひゃ", "ひゃあ", "ひゅ", "ひゅう", "ひょ", "ひょえ", "ひん",
+    "ああ", "あう", "あえ", "あお", "あん", "あは", "あひ", "あふ", "あへ", "あほ", "あわ",
+    "んあ", "んい", "んう", "んえ", "んお", "んふ", "んむ", "んぐ", "んく", "んは", "んひ", "んちゅ", "んん", "んぎ",
+    "うあ", "うい", "うえ", "うお", "うう", "うん", "うわ", "うわあ", "うふ", "うへ", "うぐ", "うぎ", "うひ", "うげ", "うぷ",
+    "えあ", "えい", "えう", "ええ", "えお", "えへ", "えふ", "えん", "えぐ",
+    "おお", "おう", "おふ", "おほ", "おん", "おえ", "おわ", "おひょ",
+    "くう", "くあ", "くふ", "くす", "くひ", "くく", "くくく", "くすくす", "くしゅ",
+    "ぐう", "ぐあ", "ぐえ", "ぐふ", "ぐへ", "ぐちゅ", "ぐす", "ぐび",
+    "きゃ", "きゃあ", "ぎゃ", "ぎゃあ", "ぎい", "ぎえ", "ぎゅ", "ぎく",
+    "わあ", "わい", "わお", "わは", "わふ", "わん",
+    "やあ", "やふ", "やん",
+    "へえ", "へい", "へう", "へへ", "へふ", "へへへ",
+    "ほお", "ほう", "ほえ", "ほへ", "ほほ", "ほほほ", "おほほ",
+    "むう", "むふ", "むん", "むふふ",
+    "ちゅ", "ちゅう", "ちゅぱ", "ちゅる", "ちゅく", "じゅ", "じゅう", "じゅる", "じゅぽ", "じゅぱ",
+    "ぺろ", "れろ", "ぬる", "びく", "ぴく", "どき", "ずき", "ぷしゅ", "ぷは", "ぷはあ", "ぷく", "ぷう", "ぶふ",
+    "げほ", "ごほ", "こほん", "けほ", "すん", "ずず", "ぜえ", "ぜい",
+    "はは", "ははは", "あはは", "あははは", "うふふ", "ふふ", "ふふふ", "えへへ",
+    "けけけ", "げへへ", "にひ", "にひひ", "ひひ", "ひひひ", "うひょ", "あひょ",
+    "にゃ", "にゃあ", "にゃん", "みゃ",
+    "はあはあ", "ふうふう", "ぜえぜえ", "はふはふ", "あうあう", "あんあん",
+    "んあんあ", "んふんふ", "どきどき", "びくびく", "ぷるぷる", "ちゅちゅ",
+    "ぺろぺろ", "じゅるじゅる", "ずきずき", "げほげほ", "ごほごほ",
+})
+_ZH_SINGLE_INTERJ = frozenset(
+    "啊嗯唔哈呵嘿哼呼哦噢唉哎诶咦呀哇呃额欸呜嘤咿嘶啧噗咳嗷切"
+)
+_ZH_MULTI_INTERJ = frozenset({
+    "哈啊", "呜哇", "哎呀", "哎哟", "嗯啊", "啊呀", "唔嗯", "噗嗤", "咳咳", "呼啊", "啊啊",
+})
+_KO_INTERJ = frozenset({
+    "아", "어", "응", "음", "으", "흐", "하", "후", "허", "히", "흡", "윽", "악",
+    "우", "오", "에", "잉", "엥", "쳇", "흥", "휴", "흣", "앗", "헉", "엉",
+    "하아", "흐응", "아아", "으윽", "하하", "호호", "히히", "후우", "크윽", "으아", "끄응", "푸흡",
+})
+_EN_INTERJ = frozenset({
+    "ah", "aah", "oh", "ooh", "uh", "um", "hm", "mm", "m", "eh", "er",
+    "ha", "hah", "haha", "hahaha", "hehe", "hehehe", "heh", "huff", "puff",
+    "phew", "ugh", "argh", "ack", "eek", "eep", "oof", "ow", "ouch", "aw",
+    "wah", "whoa", "woah", "whew", "tsk", "tch", "psh", "pf", "pft", "mph",
+    "hmph", "nn", "n", "ng", "ngh", "hn", "hng", "guh", "gah", "bah", "huh",
+    "meh", "bleh", "sh", "psst", "z", "zz", "mwah", "pant", "gasp", "sigh", "ahem",
+})
+
+
+def _is_interjection_token(tok: str) -> bool:
+    if not tok:
+        return True
+    if any(c.isdigit() for c in tok):
+        return False
+
+    # Pure Japanese kana (including prolonged mark 'ー')
+    if all(('\u3040' <= c <= '\u309f') or ('\u30a0' <= c <= '\u30ff') for c in tok):
+        hira = "".join(
+            chr(ord(c) - 0x60) if 0x30A1 <= ord(c) <= 0x30F6 else c
+            for c in tok
+        )
+        if hira in ("いい", "ぱぱ", "ばば", "じじ", "ちち", "やや"):
+            return False
+        h_clean = hira.replace("ー", "").replace("っ", "")
+        if not h_clean:
+            return True
+        h_dedup = re.sub(r"(.)\1+", r"\1", h_clean)
+        h_norm = re.sub(r"(.)\1+", r"\1", h_clean.translate(_JA_SMALL_VOWEL_MAP))
+        if len(h_norm) == 1:
+            return h_norm in _JA_SINGLE_INTERJ
+        if h_norm in _JA_MULTI_INTERJ or h_dedup in _JA_MULTI_INTERJ:
+            return True
+        m = re.fullmatch(r"(.{1,2})\1{1,3}", h_norm)
+        if m:
+            unit = m.group(1)
+            if (len(unit) == 1 and unit in _JA_SINGLE_INTERJ) or unit in _JA_MULTI_INTERJ:
+                return True
+        return False
+
+    # Pure CJK ideographs (only explicit modal/interjection characters, never semantic words like 誰/何/好)
+    if all('\u4e00' <= c <= '\u9fff' for c in tok):
+        dedup = re.sub(r"(.)\1+", r"\1", tok)
+        if len(dedup) == 1 and dedup in _ZH_SINGLE_INTERJ:
+            return True
+        if tok in _ZH_MULTI_INTERJ or dedup in _ZH_MULTI_INTERJ:
+            return True
+        return False
+
+    # Pure Korean hangul / jamo
+    if all(('\uac00' <= c <= '\ud7af') or ('\u3130' <= c <= '\u318f') for c in tok):
+        if all(c in "ㅋㅎㅠㅜㅇㄷ" for c in tok):
+            return True
+        dedup = re.sub(r"(.)\1+", r"\1", tok)
+        return tok in _KO_INTERJ or dedup in _KO_INTERJ
+
+    # Pure ASCII Latin interjections (e.g. Ah!, Uh..., Mmm, Hmph, Ugh, Haha)
+    if all(('a' <= c <= 'z') or ('A' <= c <= 'Z') for c in tok):
+        low = tok.lower()
+        collapsed = re.sub(r"(.)\1+", r"\1", low)
+        return low in _EN_INTERJ or collapsed in _EN_INTERJ
+
+    return False
+
+
+def is_interjection_text(text: str) -> bool:
+    """
+    Returns True when text consists solely of punctuation/symbols or pure vocalizations /
+    interjections (single interjection character or interjection + punctuation/elongations,
+    e.g. 'あっ', 'はぁ…', 'んっ♥', 'えっ！？', '……', 'Ah!', 'Mmm...'), while returning False
+    for genuine spoken dialogue.
+    """
+    s = (text or "").strip()
+    if not s:
+        return False
+    core = _INTERJ_SEP_RE.sub("", s)
+    if not core:
+        return True
+    tokens = [t for t in _INTERJ_SEP_RE.split(s) if t]
+    if not tokens:
+        return True
+    if len(tokens) > 4 or len(core) > 12:
+        return False
+    return all(_is_interjection_token(t) for t in tokens)
+
+
+def extract_skip_interjections(
+    config: Any, default: bool = DEFAULT_SKIP_INTERJECTIONS
+) -> bool:
+    """Extracts skip_interjections boolean from any config shape (defaults to True)."""
+    raw = None
+    if config is not None:
+        if isinstance(config, dict):
+            style_cfg = config.get("style")
+            if isinstance(style_cfg, dict) and style_cfg.get("skip_interjections") is not None:
+                raw = style_cfg.get("skip_interjections")
+            elif config.get("skip_interjections") is not None:
+                raw = config.get("skip_interjections")
+        else:
+            if hasattr(config, "skip_interjections"):
+                raw = getattr(config, "skip_interjections", None)
+            elif hasattr(config, "style") and hasattr(config.style, "skip_interjections"):
+                raw = getattr(config.style, "skip_interjections", None)
+    return bool(default if raw is None else raw)
+
+
+def is_block_ignored_interjection(block: Any, skip_interjections: bool = True) -> bool:
+    """Returns True when a dialogue/bubble block is a pure interjection that should be preserved verbatim."""
+    if not skip_interjections or block is None:
+        return False
+    if bool(_block_get(block, "force_erase", False)):
+        return False
+    # Dedicated onomatopoeia blocks are already governed by onomatopoeia_mode (normal/transparent/ignore)
+    if str(_block_get(block, "type", "") or "").strip().lower() == "onomatopoeia":
+        return False
+    orig = str(_block_get(block, "original_text", "") or "").strip()
+    if not orig:
+        return False
+    return is_interjection_text(orig)
+
+
 def partition_render_blocks(
     blocks: Optional[List[Any]],
     onomatopoeia_mode: str = "normal",
     max_font_size_pct: float = 0.0,
     img_w: int = 0,
     img_h: int = 0,
+    skip_interjections: bool = False,
 ) -> Tuple[List[Any], List[Any]]:
-    """Splits blocks into (active_render_blocks, ignored_blocks) for ignored SFX or oversized fonts."""
+    """Splits blocks into (active_render_blocks, ignored_blocks) for ignored SFX, interjections, or oversized fonts."""
     active: List[Any] = []
     ignored: List[Any] = []
     for b in (blocks or []):
-        if is_block_ignored_onomatopoeia(b, onomatopoeia_mode) or (
-            max_font_size_pct > 0.0 and is_block_oversized_font(b, max_font_size_pct, img_w=img_w, img_h=img_h)
+        if (
+            is_block_ignored_onomatopoeia(b, onomatopoeia_mode)
+            or (skip_interjections and is_block_ignored_interjection(b, skip_interjections))
+            or (max_font_size_pct > 0.0 and is_block_oversized_font(b, max_font_size_pct, img_w=img_w, img_h=img_h))
         ):
             ignored.append(b)
         else:

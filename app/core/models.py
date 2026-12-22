@@ -342,6 +342,7 @@ class StyleConfig:
     auto_emphasis_style: bool = True
     emphasis_font_family: str = "思源黑体特粗"
     onomatopoeia_mode: str = OnomatopoeiaMode.NORMAL.value
+    skip_interjections: bool = True
     reading_direction: str = ReadingOrderMode.MANGA_RTL.value
     export_compressed: bool = False
 

@@ -85,11 +85,14 @@ class PipelineWorker(QThread):
 
             from app.core.pipeline.utils import (
                 extract_onomatopoeia_mode,
+                extract_skip_interjections,
+                is_block_ignored_interjection,
                 is_block_ignored_onomatopoeia,
                 partition_render_blocks,
                 prepare_render_base,
             )
             onoma_mode = extract_onomatopoeia_mode(self.config)
+            skip_interj = extract_skip_interjections(self.config)
 
             if blocks:
                 try:
@@ -104,6 +107,7 @@ class PipelineWorker(QThread):
                     bool(str(b.get("original_text", "")).strip())
                     and not b.get("translated_text")
                     and not is_block_ignored_onomatopoeia(b, onoma_mode)
+                    and not is_block_ignored_interjection(b, skip_interj)
                     for b in (blocks or [])
                 )
             ):
@@ -123,7 +127,9 @@ class PipelineWorker(QThread):
                 def trans_cb(pct, msg):
                     self.sig_progress.emit(int(50 + pct * 0.20), msg)
 
-                blocks = trans_eng.translate_blocks(blocks, progress_callback=trans_cb, onomatopoeia_mode=onoma_mode)
+                blocks = trans_eng.translate_blocks(
+                    blocks, progress_callback=trans_cb, onomatopoeia_mode=onoma_mode, skip_interjections=skip_interj
+                )
                 self.sig_step_done.emit("translate", blocks)
 
             # 3. Inpainting Stage
@@ -141,7 +147,8 @@ class PipelineWorker(QThread):
                     onomatopoeia_dilation=self.config.get("onomatopoeia_dilation", 6),
                     feather_radius=self.config.get("feather_radius", 4),
                     progress_callback=inpaint_cb,
-                    onomatopoeia_mode=onoma_mode
+                    onomatopoeia_mode=onoma_mode,
+                    skip_interjections=skip_interj,
                 )
                 self.sig_step_done.emit("inpaint", erased_img)
 
@@ -159,7 +166,9 @@ class PipelineWorker(QThread):
             self.sig_progress.emit(92, "正在生成高保真排版与字体渲染...")
             typo_eng = TypographyEngine()
             base_bg = erased_img if erased_img is not None else original_img
-            render_blocks, ignored_blocks = partition_render_blocks(blocks, onoma_mode)
+            render_blocks, ignored_blocks = partition_render_blocks(
+                blocks, onoma_mode, skip_interjections=skip_interj
+            )
             render_base = prepare_render_base(base_bg, original_img, render_blocks, ignored_blocks)
             translated_img = typo_eng.render_translations(render_base, render_blocks, self.config)
             self.sig_step_done.emit("render", translated_img)

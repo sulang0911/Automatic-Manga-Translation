@@ -1307,7 +1307,8 @@ class TypographyEngine:
 
         speaker_color_map = self._build_page_speaker_color_map(blocks)
 
-        from app.core.pipeline.utils import is_block_ignored_onomatopoeia
+        from app.core.pipeline.utils import is_block_ignored_interjection, is_block_ignored_onomatopoeia
+        skip_interj = bool(getattr(cfg, "skip_interjections", True))
         scale_val = max(0.1, float(cfg.font_size_scale))
         eff_min = float(cfg.min_font_size)
         base_max_fs = float(getattr(cfg, "max_font_size", 72) or 72)
@@ -1335,6 +1336,8 @@ class TypographyEngine:
                 continue
 
             if is_block_ignored_onomatopoeia(block, cfg.onomatopoeia_mode):
+                continue
+            if is_block_ignored_interjection(block, skip_interj):
                 continue
 
             orig_x, orig_y, orig_w, orig_h = block.to_pixel_rect(w_img, h_img)

@@ -55,6 +55,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "auto_stroke_width": True,
     "text_orientation": "auto",  # "auto" | "horizontal" | "vertical"
     "onomatopoeia_mode": "normal",  # "normal" | "transparent" | "ignore"
+    "skip_interjections": True,  # Skip pure interjections/breaths/symbols by default; translate dialogue only
 
     # UI Preferences
     "theme": "dark",  # "dark" | "light" | "system"
