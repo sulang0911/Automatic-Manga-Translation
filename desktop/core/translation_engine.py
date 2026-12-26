@@ -72,14 +72,20 @@ class TranslationEngine:
         progress_callback=None,
         onomatopoeia_mode: str = "normal",
         skip_interjections: bool = False,
+        skip_in_scene_props: bool = True,
     ) -> List[Dict[str, Any]]:
         if not blocks:
             return []
 
-        from app.core.pipeline.utils import is_block_ignored_interjection, is_block_ignored_onomatopoeia
+        from app.core.pipeline.utils import (
+            detect_in_scene_prop_block_indices,
+            is_block_ignored_interjection,
+            is_block_ignored_onomatopoeia,
+        )
+        prop_indices = detect_in_scene_prop_block_indices(blocks) if skip_in_scene_props else set()
         active_blocks: List[Dict[str, Any]] = []
-        for b in blocks:
-            if is_block_ignored_onomatopoeia(b, onomatopoeia_mode) or is_block_ignored_interjection(b, skip_interjections):
+        for idx, b in enumerate(blocks):
+            if idx in prop_indices or is_block_ignored_onomatopoeia(b, onomatopoeia_mode) or is_block_ignored_interjection(b, skip_interjections):
                 if isinstance(b, dict):
                     b["translated_text"] = ""
                 else:
@@ -91,8 +97,8 @@ class TranslationEngine:
             return blocks
 
         def _clear_ignored_onomatopoeia():
-            for b in blocks:
-                if is_block_ignored_onomatopoeia(b, onomatopoeia_mode) or is_block_ignored_interjection(b, skip_interjections):
+            for idx, b in enumerate(blocks):
+                if idx in prop_indices or is_block_ignored_onomatopoeia(b, onomatopoeia_mode) or is_block_ignored_interjection(b, skip_interjections):
                     if isinstance(b, dict):
                         b["translated_text"] = ""
                     else:

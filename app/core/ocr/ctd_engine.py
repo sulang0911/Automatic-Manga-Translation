@@ -17,7 +17,7 @@ try:
 except ImportError:
     torch = None
 
-from app.core.ocr.base import calculate_polygon_angle
+from app.core.ocr.base import calculate_polygon_angle, compute_bubble_labels, _has_bubble_waist_pinch
 
 logger = logging.getLogger(__name__)
 
@@ -248,6 +248,377 @@ def _cluster_lines_by_angle(lines_list: List[Any], img_src: Optional[np.ndarray]
     return final_groups
 
 
+def _refine_light_bubble_boxes(
+    raw_boxes: List[Dict[str, Any]],
+    image: Optional[np.ndarray],
+) -> List[Dict[str, Any]]:
+    """
+    Refines light speech-bubble detector boxes that cross exterior dark outlines (bubble
+    borders or panel lines):
+    1) Splits a single box spanning multiple distinct enclosed white bubbles.
+    2) Splits a single box spanning diagonally-disjoint lobes of a conjoined peanut bubble
+       whose opposite empty corners fall outside the bubble contour.
+    3) Tightens a sloppy/tilted box that overshot across a border into an adjacent bubble
+       back onto its actual enclosed ink (with accurate upright column count & angle).
+    Leaves clean interior boxes untouched with negligible overhead.
+    """
+    if not raw_boxes or image is None or not hasattr(image, "shape") or image.size == 0:
+        return raw_boxes
+
+    h_img, w_img = image.shape[:2]
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    bubble_labels: Optional[np.ndarray] = None
+
+    def _cluster_vertical_columns(gs: List[Tuple[int, int, int, int, int]]) -> List[List[Tuple[int, int, int, int, int]]]:
+        if len(gs) <= 1:
+            return [list(gs)] if gs else []
+        med_cc = max(8.0, float(np.median([max(g[2] - g[0], g[3] - g[1]) for g in gs])))
+        m = len(gs)
+        adj = [[] for _ in range(m)]
+        for i in range(m):
+            ax1, ay1, ax2, ay2, _ = gs[i]
+            for j in range(i + 1, m):
+                bx1, by1, bx2, by2, _ = gs[j]
+                x_ov = min(ax2, bx2) - max(ax1, bx1)
+                y_ov = min(ay2, by2) - max(ay1, by1)
+                x_gap = max(0, max(ax1, bx1) - min(ax2, bx2))
+                if x_ov > 0 or (y_ov > 0 and x_gap <= max(8.0, 0.35 * med_cc)):
+                    adj[i].append(j)
+                    adj[j].append(i)
+        seen = [False] * m
+        cols: List[List[Tuple[int, int, int, int, int]]] = []
+        for i in range(m):
+            if seen[i]:
+                continue
+            comp: List[Tuple[int, int, int, int, int]] = []
+            q = [i]
+            seen[i] = True
+            while q:
+                cur = q.pop(0)
+                comp.append(gs[cur])
+                for nb in adj[cur]:
+                    if not seen[nb]:
+                        seen[nb] = True
+                        q.append(nb)
+            cols.append(comp)
+        cols.sort(key=lambda col: -max(g[2] for g in col))
+        return cols
+
+    def _build_sub_box(
+        orig_box: Dict[str, Any],
+        gs: List[Tuple[int, int, int, int, int]],
+        cols: List[List[Tuple[int, int, int, int, int]]],
+        owner: int,
+        outline_mask_full: np.ndarray,
+        rx1: int,
+        ry1: int,
+        bx1: int,
+        by1: int,
+        bx2: int,
+        by2: int,
+    ) -> Dict[str, Any]:
+        tx1 = max(bx1, min(g[0] for g in gs))
+        ty1 = max(by1, min(g[1] for g in gs))
+        tx2 = min(bx2, max(g[2] for g in gs))
+        ty2 = min(by2, max(g[3] for g in gs))
+        tw = max(1, tx2 - tx1)
+        th = max(1, ty2 - ty1)
+        pad_in = max(6, min(20, int(round(0.10 * min(tw, th)))))
+
+        oh, ow = outline_mask_full.shape[:2]
+
+        def _strip_safe(sx1: int, sy1: int, sx2: int, sy2: int) -> bool:
+            if sx2 <= sx1 or sy2 <= sy1:
+                return False
+            lbl_s = bubble_labels[sy1:sy2, sx1:sx2]
+            if np.any((lbl_s > 0) & (lbl_s != owner)):
+                return False
+            oy1_s, oy2_s = max(0, sy1 - ry1), min(oh, sy2 - ry1)
+            ox1_s, ox2_s = max(0, sx1 - rx1), min(ow, sx2 - rx1)
+            if oy2_s > oy1_s and ox2_s > ox1_s and np.any(outline_mask_full[oy1_s:oy2_s, ox1_s:ox2_s]):
+                return False
+            return True
+
+        nx1, ny1, nx2, ny2 = tx1, ty1, tx2, ty2
+        for _ in range(pad_in):
+            if nx1 > bx1 and _strip_safe(nx1 - 1, ny1, nx1, ny2):
+                nx1 -= 1
+            else:
+                break
+        for _ in range(pad_in):
+            if nx2 < bx2 and _strip_safe(nx2, ny1, nx2 + 1, ny2):
+                nx2 += 1
+            else:
+                break
+        for _ in range(pad_in):
+            if ny1 > by1 and _strip_safe(nx1, ny1 - 1, nx2, ny1):
+                ny1 -= 1
+            else:
+                break
+        for _ in range(pad_in):
+            if ny2 < by2 and _strip_safe(nx1, ny2, nx2, ny2 + 1):
+                ny2 += 1
+            else:
+                break
+
+        col_rects = [
+            (min(g[0] for g in col), min(g[1] for g in col), max(g[2] for g in col), max(g[3] for g in col))
+            for col in cols if col
+        ]
+        tall_cols = sum(1 for c in col_rects if (c[3] - c[1]) >= (c[2] - c[0]) * 1.15)
+        is_vert_cols = ((ny2 - ny1) >= (nx2 - nx1) * 0.85) and (tall_cols >= max(1, len(col_rects) // 2))
+        if is_vert_cols and col_rects:
+            sub_lines = [
+                [[c[0], c[1]], [c[2], c[1]], [c[2], c[3]], [c[0], c[3]]]
+                for c in col_rects
+            ]
+            sub_lc = len(col_rects)
+        else:
+            sub_lines = []
+            sub_lc = max(1, int(orig_box.get("line_count", 1) or 1))
+
+        new_b = dict(orig_box)
+        new_b.update({
+            "xmin": int(nx1),
+            "ymin": int(ny1),
+            "xmax": int(nx2),
+            "ymax": int(ny2),
+            "polygon": [[int(nx1), int(ny1)], [int(nx2), int(ny1)], [int(nx2), int(ny2)], [int(nx1), int(ny2)]],
+            "angle": 0.0,
+            "lines": sub_lines,
+            "line_count": sub_lc,
+        })
+        return new_b
+
+    refined: List[Dict[str, Any]] = []
+    for box in raw_boxes:
+        bx1 = max(0, min(w_img - 1, int(box.get("xmin", 0))))
+        by1 = max(0, min(h_img - 1, int(box.get("ymin", 0))))
+        bx2 = max(bx1 + 1, min(w_img, int(box.get("xmax", 0))))
+        by2 = max(by1 + 1, min(h_img, int(box.get("ymax", 0))))
+        bw, bh = bx2 - bx1, by2 - by1
+        ang = float(box.get("angle", 0.0) or 0.0)
+
+        if bw < 30 or bh < 30 or abs(ang) >= 15.0:
+            refined.append(box)
+            continue
+
+        crop_g = gray[by1:by2, bx1:bx2]
+        if crop_g.size == 0 or float(np.median(crop_g)) < 215.0:
+            refined.append(box)
+            continue
+
+        b_ring = np.concatenate([crop_g[0, :], crop_g[-1, :], crop_g[:, 0], crop_g[:, -1]])
+        if float(np.mean(b_ring < 140)) < 0.005:
+            refined.append(box)
+            continue
+
+        pad = min(400, max(96, int(round(0.65 * max(bw, bh)))))
+        rx1, ry1 = max(0, bx1 - pad), max(0, by1 - pad)
+        rx2, ry2 = min(w_img, bx2 + pad), min(h_img, by2 + pad)
+        sub_dark = (gray[ry1:ry2, rx1:rx2] < 160).astype(np.uint8) * 255
+        n_cc, dlbl, dstats, _ = cv2.connectedComponentsWithStats(sub_dark)
+        lx1, ly1, lx2, ly2 = bx1 - rx1, by1 - ry1, bx2 - rx1, by2 - ry1
+        win_h, win_w = sub_dark.shape[:2]
+        inner_dlbl = dlbl[ly1:ly2, lx1:lx2]
+        inner_cids = np.unique(inner_dlbl)
+        min_reach = max(12, min(48, int(round(0.28 * min(bw, bh)))))
+
+        outline_cids = set()
+        glyph_ccs: List[Tuple[int, int, int, int, int]] = []
+        for cid in inner_cids:
+            if cid == 0:
+                continue
+            cx, cy, cw, ch, area = [int(v) for v in dstats[cid]]
+            in_px = int(np.count_nonzero(inner_dlbl == cid))
+            out_px = area - in_px
+            out_reach = max(lx1 - cx, ly1 - cy, (cx + cw) - lx2, (cy + ch) - ly2)
+            out_sides = (
+                int(lx1 - cx >= 8)
+                + int(ly1 - cy >= 8)
+                + int((cx + cw) - lx2 >= 8)
+                + int((cy + ch) - ly2 >= 8)
+            )
+            touches_win_outer = (
+                (cx <= 1 and rx1 > 0)
+                or (cy <= 1 and ry1 > 0)
+                or (cx + cw >= win_w - 1 and rx2 < w_img)
+                or (cy + ch >= win_h - 1 and ry2 < h_img)
+            )
+            if out_reach >= min_reach and (
+                out_px >= max(in_px * 1.5, 180)
+                or ((touches_win_outer or out_sides >= 2) and out_px >= max(in_px * 0.75, 180))
+            ):
+                outline_cids.add(int(cid))
+            elif in_px >= 8:
+                gx1 = max(bx1, rx1 + cx)
+                gy1 = max(by1, ry1 + cy)
+                gx2 = min(bx2, rx1 + cx + cw)
+                gy2 = min(by2, ry1 + cy + ch)
+                if gx2 > gx1 and gy2 > gy1:
+                    glyph_ccs.append((gx1, gy1, gx2, gy2, in_px))
+
+        if not outline_cids or not glyph_ccs:
+            refined.append(box)
+            continue
+
+        if bubble_labels is None:
+            bubble_labels = compute_bubble_labels(image)
+        if bubble_labels is None:
+            refined.append(box)
+            continue
+
+        by_owner: Dict[int, List[Tuple[int, int, int, int, int]]] = {}
+        for g in glyph_ccs:
+            gx1, gy1, gx2, gy2, _ = g
+            rx_g1, ry_g1 = max(0, gx1 - 6), max(0, gy1 - 6)
+            rx_g2, ry_g2 = min(w_img, gx2 + 6), min(h_img, gy2 + 6)
+            patch = bubble_labels[ry_g1:ry_g2, rx_g1:rx_g2]
+            # Sample ONLY the outer 6px perimeter ring around the glyph (excluding its interior)
+            # so hollow symbols like '♡', '○', '◎', or 'O' never get hijacked by their own interior hole label.
+            ring_mask = np.ones(patch.shape, dtype=bool)
+            ring_mask[gy1 - ry_g1:gy2 - ry_g1, gx1 - rx_g1:gx2 - rx_g1] = False
+            ring_vals = patch[ring_mask]
+            pos = ring_vals[ring_vals > 0]
+            if pos.size == 0:
+                pos = patch[patch > 0]
+            owner = int(np.bincount(pos).argmax()) if pos.size > 0 else 0
+            if owner > 0:
+                by_owner.setdefault(owner, []).append(g)
+
+        if not by_owner:
+            refined.append(box)
+            continue
+
+        tot_area = sum(sum(g[4] for g in gs) for gs in by_owner.values())
+        min_owner_area = max(80, int(round(tot_area * 0.04)))
+        valid_owners = {
+            ow: gs for ow, gs in by_owner.items()
+            if sum(g[4] for g in gs) >= min_owner_area
+        }
+        if not valid_owners:
+            refined.append(box)
+            continue
+
+        outline_mask_full = np.isin(dlbl, list(outline_cids))
+
+        # Case 1: Box spans 2+ distinct enclosed white speech bubbles -> split per bubble
+        if len(valid_owners) >= 2:
+            owner_items = sorted(
+                valid_owners.items(),
+                key=lambda kv: (-max(g[2] for g in kv[1]), min(g[1] for g in kv[1]))
+            )
+            for ow, gs in owner_items:
+                cols = _cluster_vertical_columns(gs)
+                refined.append(_build_sub_box(box, gs, cols, ow, outline_mask_full, rx1, ry1, bx1, by1, bx2, by2))
+            continue
+
+        # Case 2: Single enclosing white bubble label
+        owner, gs = next(iter(valid_owners.items()))
+        cols = _cluster_vertical_columns(gs)
+
+        # Case 2a: Conjoined diagonal multi-lobe peanut bubble split
+        did_lobe_split = False
+        if len(cols) >= 2 and bh >= bw * 0.80:
+            col_bounds = [
+                (min(g[0] for g in c), min(g[1] for g in c), max(g[2] for g in c), max(g[3] for g in c))
+                for c in cols
+            ]
+            ref_col_w = max(16.0, float(np.median([cb[2] - cb[0] for cb in col_bounds])))
+            k_cols = len(cols)
+            lobe_adj = [[] for _ in range(k_cols)]
+            for i in range(k_cols):
+                ax1, ay1, ax2, ay2 = col_bounds[i]
+                for j in range(i + 1, k_cols):
+                    bx1_c, by1_c, bx2_c, by2_c = col_bounds[j]
+                    y_ov = min(ay2, by2_c) - max(ay1, by1_c)
+                    x_gap = max(0, max(ax1, bx1_c) - min(ax2, bx2_c))
+                    min_col_h = max(1, min(ay2 - ay1, by2_c - by1_c))
+                    diag_disjoint = (y_ov <= 0) and (x_gap >= max(24.0, 1.2 * ref_col_w))
+                    waist_split = (
+                        not diag_disjoint
+                        and x_gap >= max(16.0, 0.45 * ref_col_w)
+                        and y_ov < 0.45 * min_col_h
+                        and _has_bubble_waist_pinch(
+                            bubble_labels, owner,
+                            ax1, ay1, ax2, ay2,
+                            bx1_c, by1_c, bx2_c, by2_c,
+                            is_norm=False,
+                        )
+                    )
+                    if not (diag_disjoint or waist_split):
+                        lobe_adj[i].append(j)
+                        lobe_adj[j].append(i)
+
+            seen_c = [False] * k_cols
+            lobe_groups: List[List[int]] = []
+            for i in range(k_cols):
+                if seen_c[i]:
+                    continue
+                grp: List[int] = []
+                q = [i]
+                seen_c[i] = True
+                while q:
+                    cur = q.pop(0)
+                    grp.append(cur)
+                    for nb in lobe_adj[cur]:
+                        if not seen_c[nb]:
+                            seen_c[nb] = True
+                            q.append(nb)
+                grp.sort()
+                lobe_groups.append(grp)
+
+            if len(lobe_groups) >= 2:
+                lobe_rects = [
+                    (
+                        min(col_bounds[ci][0] for ci in grp),
+                        min(col_bounds[ci][1] for ci in grp),
+                        max(col_bounds[ci][2] for ci in grp),
+                        max(col_bounds[ci][3] for ci in grp),
+                    )
+                    for grp in lobe_groups
+                ]
+                all_pairs_exterior = True
+                for i in range(len(lobe_rects)):
+                    for j in range(i + 1, len(lobe_rects)):
+                        a = lobe_rects[i]
+                        b_r = lobe_rects[j]
+                        c1 = bubble_labels[a[1]:a[3], b_r[0]:b_r[2]]
+                        c2 = bubble_labels[b_r[1]:b_r[3], a[0]:a[2]]
+                        out1 = float(np.mean(c1 != owner)) if c1.size > 0 else 0.0
+                        out2 = float(np.mean(c2 != owner)) if c2.size > 0 else 0.0
+                        if max(out1, out2) < 0.35:
+                            all_pairs_exterior = False
+                            break
+                    if not all_pairs_exterior:
+                        break
+
+                if all_pairs_exterior:
+                    lobe_groups.sort(key=lambda grp: (-max(col_bounds[ci][2] for ci in grp), min(col_bounds[ci][1] for ci in grp)))
+                    for grp in lobe_groups:
+                        sub_cols = [cols[ci] for ci in grp]
+                        sub_gs = [g for c in sub_cols for g in c]
+                        refined.append(
+                            _build_sub_box(box, sub_gs, sub_cols, owner, outline_mask_full, rx1, ry1, bx1, by1, bx2, by2)
+                        )
+                    did_lobe_split = True
+
+        if did_lobe_split:
+            continue
+
+        # Case 2b: Oversized/tilted box that crossed a border into a neighboring bubble or exterior
+        tx1, ty1 = min(g[0] for g in gs), min(g[1] for g in gs)
+        tx2, ty2 = max(g[2] for g in gs), max(g[3] for g in gs)
+        sub_lbl = bubble_labels[by1:by2, bx1:bx2]
+        foreign_frac = float(np.mean((sub_lbl > 0) & (sub_lbl != owner))) if sub_lbl.size > 0 else 0.0
+        if foreign_frac >= 0.08 or (tx2 - tx1) < bw * 0.78 or (ty2 - ty1) < bh * 0.78:
+            refined.append(_build_sub_box(box, gs, cols, owner, outline_mask_full, rx1, ry1, bx1, by1, bx2, by2))
+        else:
+            refined.append(box)
+
+    return refined
+
+
 class ComicTextDetectorEngine:
     """
     Wrapper around comic_text_detector.inference.TextDetector.
@@ -256,6 +627,7 @@ class ComicTextDetectorEngine:
 
     _cluster_lines_by_angle = staticmethod(_cluster_lines_by_angle)
     _has_dark_boundary_barrier_lines = staticmethod(_has_dark_boundary_barrier_lines)
+    _refine_light_bubble_boxes = staticmethod(_refine_light_bubble_boxes)
 
     def __init__(
         self,
@@ -426,4 +798,5 @@ class ComicTextDetectorEngine:
                     "line_count": max(1, len(cl_line_data)),
                 })
 
+        raw_boxes = _refine_light_bubble_boxes(raw_boxes, image)
         return raw_boxes, mask_refined

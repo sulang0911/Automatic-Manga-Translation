@@ -713,6 +713,267 @@ def is_block_ignored_interjection(block: Any, skip_interjections: bool = True) -
     return is_interjection_text(orig)
 
 
+_PROP_FORM_SYMBOL_RE = re.compile(r"[□■☐☑✓✔●○◎▪▫▸▹◆◇]")
+_PROP_CHECKBOX_CHAR_RE = re.compile(r"^[ロ口回○●□■☑☐✓]$")
+
+
+def _effective_block_tilt_deg(block: Any) -> float:
+    """Returns signed tilt angle in degrees ([-90, 90]) from block.angle or polygon top-edge."""
+    ang = float(_block_get(block, "angle", 0.0) or 0.0)
+    poly = _block_get(block, "polygon", None) or []
+    pang = 0.0
+    if len(poly) >= 2:
+        try:
+            dx = float(poly[1][0]) - float(poly[0][0])
+            dy = float(poly[1][1]) - float(poly[0][1])
+            if abs(dx) > 1e-3 or abs(dy) > 1e-3:
+                raw = math.degrees(math.atan2(dy, dx))
+                while raw > 90.0:
+                    raw -= 180.0
+                while raw < -90.0:
+                    raw += 180.0
+                if abs(abs(raw) - 90.0) < 3.0:
+                    raw = 0.0
+                pang = raw
+        except Exception:
+            pang = 0.0
+    return ang if abs(ang) >= abs(pang) else pang
+
+
+def _block_font_size_pct_for_prop(block: Any, img_w: int = 0, img_h: int = 0) -> float:
+    fs = float(_block_get(block, "font_size_pct", 0.0) or 0.0)
+    if fs > 0.0:
+        return fs
+    return estimate_block_font_size_pct(
+        float(_block_get(block, "xmin", 0.0) or 0.0),
+        float(_block_get(block, "ymin", 0.0) or 0.0),
+        float(_block_get(block, "xmax", 0.0) or 0.0),
+        float(_block_get(block, "ymax", 0.0) or 0.0),
+        text=str(_block_get(block, "original_text", "") or ""),
+        line_count=int(_block_get(block, "line_count", 1) or 1),
+        direction=str(_block_get(block, "direction", "auto") or "auto"),
+        img_w=img_w,
+        img_h=img_h,
+    )
+
+
+def detect_in_scene_prop_block_indices(
+    blocks: Optional[List[Any]],
+    img_w: int = 0,
+    img_h: int = 0,
+) -> set:
+    """
+    Detects indices of text blocks belonging to in-scene printed props — such as held sheets,
+    questionnaires, tables, forms, or book/newspaper pages drawn inside a manga panel —
+    so they are preserved verbatim (skipped by OCR, translation, erasure, and typesetting)
+    while keeping genuine dialogue bubbles (even bubbles overlapping a prop) intact.
+
+    Respects `force_erase=True` manual overrides.
+    """
+    if not blocks or len(blocks) < 2:
+        return set()
+
+    n = len(blocks)
+    xmins = [float(_block_get(b, "xmin", 0.0) or 0.0) for b in blocks]
+    ymins = [float(_block_get(b, "ymin", 0.0) or 0.0) for b in blocks]
+    xmaxs = [float(_block_get(b, "xmax", 0.0) or 0.0) for b in blocks]
+    ymaxs = [float(_block_get(b, "ymax", 0.0) or 0.0) for b in blocks]
+    angs = [_effective_block_tilt_deg(b) for b in blocks]
+    fss = [_block_font_size_pct_for_prop(b, img_w=img_w, img_h=img_h) for b in blocks]
+    dirs = [str(_block_get(b, "direction", "auto") or "auto").strip().lower() for b in blocks]
+    txts = [str(_block_get(b, "original_text", "") or "").strip() for b in blocks]
+    lcs = [int(_block_get(b, "line_count", 1) or 1) for b in blocks]
+    types = [str(_block_get(b, "type", "bubble") or "bubble").strip().lower() for b in blocks]
+    forced = [bool(_block_get(b, "force_erase", False)) for b in blocks]
+
+    def _box_gaps(i: int, j: int) -> Tuple[float, float, float]:
+        gx = max(0.0, max(xmins[i] - xmaxs[j], xmins[j] - xmaxs[i]))
+        gy = max(0.0, max(ymins[i] - ymaxs[j], ymins[j] - ymaxs[i]))
+        return math.hypot(gx, gy), gx, gy
+
+    upright_vert = [
+        i for i in range(n)
+        if dirs[i] == "vertical" and abs(angs[i]) < 10.0 and fss[i] >= 1.1 and types[i] != "onomatopoeia"
+    ]
+    upright_all = [
+        i for i in range(n)
+        if abs(angs[i]) < 10.0 and fss[i] >= 1.1 and types[i] != "onomatopoeia"
+    ]
+    ref_pool = upright_vert if len(upright_vert) >= 3 else upright_all
+    if ref_pool:
+        ref_fs = float(np.median([fss[i] for i in ref_pool]))
+    else:
+        pos_fss = [f for f in fss if f > 0.0]
+        ref_fs = float(np.median(pos_fss)) if pos_fss else 2.0
+
+    flagged: set = set()
+
+    # Mode 1: Oblique held paper / book / questionnaire / table cluster (|angle| >= 14 deg)
+    oblique_idx = [
+        i for i in range(n)
+        if abs(angs[i]) >= 14.0 and not forced[i] and types[i] != "onomatopoeia"
+    ]
+    if len(oblique_idx) >= 2:
+        visited: set = set()
+        for seed in oblique_idx:
+            if seed in visited:
+                continue
+            comp: List[int] = []
+            queue = [seed]
+            visited.add(seed)
+            while queue:
+                u = queue.pop()
+                comp.append(u)
+                for v in oblique_idx:
+                    if v not in visited and _box_gaps(u, v)[0] <= 7.0:
+                        visited.add(v)
+                        queue.append(v)
+            if len(comp) < 2:
+                continue
+            c_angs = [angs[i] for i in comp]
+            c_fss = [fss[i] for i in comp if fss[i] > 0.0]
+            med_fs = float(np.median(c_fss)) if c_fss else 2.0
+            best_plane = max(sum(1 for a in c_angs if abs(a - a0) <= 16.0) for a0 in c_angs)
+            form_hits = sum(
+                1 for i in comp
+                if _PROP_FORM_SYMBOL_RE.search(txts[i]) or _PROP_CHECKBOX_CHAR_RE.match(txts[i])
+            )
+            total_chars = sum(len(re.sub(r"\s+", "", txts[i])) for i in comp)
+            is_small_print = (med_fs <= 1.75) and (len(ref_pool) == 0 or med_fs <= ref_fs * 0.85)
+            hit_3plus = best_plane >= 3 and is_small_print and (total_chars >= 20 or form_hits >= 1)
+            hit_2book = (
+                len(comp) == 2
+                and abs(c_angs[0] - c_angs[1]) <= 12.0
+                and med_fs <= 1.45
+                and (len(ref_pool) == 0 or med_fs <= ref_fs * 0.72)
+                and total_chars >= 36
+                and (all(lcs[i] >= 2 for i in comp) or form_hits >= 1)
+            )
+            if hit_3plus or hit_2book:
+                cx1 = min(xmins[i] for i in comp)
+                cy1 = min(ymins[i] for i in comp)
+                cx2 = max(xmaxs[i] for i in comp)
+                cy2 = max(ymaxs[i] for i in comp)
+                # Absorb tiny / 1-char stray fragments strictly enclosed inside the tilted prop hull
+                for j in range(n):
+                    if j not in comp and not forced[j]:
+                        mx = 0.5 * (xmins[j] + xmaxs[j])
+                        my = 0.5 * (ymins[j] + ymaxs[j])
+                        compact_j = re.sub(r"\s+", "", txts[j])
+                        if cx1 <= mx <= cx2 and cy1 <= my <= cy2 and (
+                            (fss[j] <= 1.25 and len(compact_j) <= 4)
+                            or (len(compact_j) <= 1 and fss[j] <= max(2.2, ref_fs * 1.05))
+                        ):
+                            comp.append(j)
+                flagged.update(comp)
+
+    # Mode 2: Compact horizontal table / form / printed-sheet cluster
+    horiz_idx = [
+        i for i in range(n)
+        if i not in flagged and dirs[i] == "horizontal" and not forced[i] and types[i] != "onomatopoeia"
+    ]
+    if len(horiz_idx) >= 4:
+        visited = set()
+        for seed in horiz_idx:
+            if seed in visited:
+                continue
+            comp = []
+            queue = [seed]
+            visited.add(seed)
+            while queue:
+                u = queue.pop()
+                comp.append(u)
+                for v in horiz_idx:
+                    if v not in visited:
+                        _, gx, gy = _box_gaps(u, v)
+                        if gx <= 8.0 and gy <= 4.5:
+                            visited.add(v)
+                            queue.append(v)
+            if len(comp) < 4:
+                continue
+            cx1 = min(xmins[i] for i in comp)
+            cy1 = min(ymins[i] for i in comp)
+            cx2 = max(xmaxs[i] for i in comp)
+            cy2 = max(ymaxs[i] for i in comp)
+            area_pct = (cx2 - cx1) * (cy2 - cy1) / 100.0
+            c_fss = [fss[i] for i in comp if fss[i] > 0.0]
+            med_fs = float(np.median(c_fss)) if c_fss else 2.0
+            side_by_side_pairs = 0
+            for a_i in range(len(comp)):
+                ia = comp[a_i]
+                ha = max(0.1, ymaxs[ia] - ymins[ia])
+                for b_i in range(a_i + 1, len(comp)):
+                    ib = comp[b_i]
+                    hb = max(0.1, ymaxs[ib] - ymins[ib])
+                    y_ov = min(ymaxs[ia], ymaxs[ib]) - max(ymins[ia], ymins[ib])
+                    x_gap = max(xmins[ia] - xmaxs[ib], xmins[ib] - xmaxs[ia])
+                    if (y_ov / min(ha, hb)) >= 0.25 and x_gap > 0.2:
+                        side_by_side_pairs += 1
+            coherent_tilt = max(
+                sum(1 for i in comp if angs[i] >= 3.5),
+                sum(1 for i in comp if angs[i] <= -3.5),
+            )
+            form_hits = sum(
+                1 for i in comp
+                if _PROP_FORM_SYMBOL_RE.search(txts[i]) or _PROP_CHECKBOX_CHAR_RE.match(txts[i])
+            )
+            hit_vert_page = (
+                len(upright_vert) >= 3
+                and area_pct <= 30.0
+                and med_fs <= 1.75
+                and med_fs <= ref_fs * 0.92
+                and (side_by_side_pairs >= 2 or coherent_tilt >= 3 or form_hits >= 2)
+            )
+            hit_any_table = (
+                len(comp) >= 5
+                and area_pct <= 25.0
+                and med_fs <= 1.35
+                and med_fs <= ref_fs * 0.72
+                and side_by_side_pairs >= 3
+                and form_hits >= 2
+            )
+            if hit_vert_page or hit_any_table:
+                flagged.update(comp)
+
+    # Mode 3: Upright dense micro-print vertical book / newspaper page cluster inside a manga panel
+    if len(upright_vert) >= 3 and ref_fs >= 1.70:
+        micro_vert = [
+            i for i in range(n)
+            if i not in flagged
+            and dirs[i] == "vertical"
+            and 0.0 < fss[i] <= min(1.05, ref_fs * 0.55)
+            and not forced[i]
+            and types[i] != "onomatopoeia"
+        ]
+        if len(micro_vert) >= 4:
+            visited = set()
+            for seed in micro_vert:
+                if seed in visited:
+                    continue
+                comp = []
+                queue = [seed]
+                visited.add(seed)
+                while queue:
+                    u = queue.pop()
+                    comp.append(u)
+                    for v in micro_vert:
+                        if v not in visited and _box_gaps(u, v)[0] <= 5.5:
+                            visited.add(v)
+                            queue.append(v)
+                if len(comp) < 4:
+                    continue
+                cx1 = min(xmins[i] for i in comp)
+                cy1 = min(ymins[i] for i in comp)
+                cx2 = max(xmaxs[i] for i in comp)
+                cy2 = max(ymaxs[i] for i in comp)
+                area_pct = (cx2 - cx1) * (cy2 - cy1) / 100.0
+                total_chars = sum(len(re.sub(r"\s+", "", txts[i])) for i in comp)
+                if area_pct <= 25.0 and total_chars >= 24:
+                    flagged.update(comp)
+
+    return flagged
+
+
 def partition_render_blocks(
     blocks: Optional[List[Any]],
     onomatopoeia_mode: str = "normal",
@@ -720,13 +981,20 @@ def partition_render_blocks(
     img_w: int = 0,
     img_h: int = 0,
     skip_interjections: bool = False,
+    skip_in_scene_props: bool = True,
 ) -> Tuple[List[Any], List[Any]]:
-    """Splits blocks into (active_render_blocks, ignored_blocks) for ignored SFX, interjections, or oversized fonts."""
+    """Splits blocks into (active_render_blocks, ignored_blocks) for ignored SFX, interjections, oversized fonts, or in-scene table/book props."""
+    blk_list = list(blocks or [])
+    prop_indices = (
+        detect_in_scene_prop_block_indices(blk_list, img_w=img_w, img_h=img_h)
+        if skip_in_scene_props else set()
+    )
     active: List[Any] = []
     ignored: List[Any] = []
-    for b in (blocks or []):
+    for idx, b in enumerate(blk_list):
         if (
-            is_block_ignored_onomatopoeia(b, onomatopoeia_mode)
+            idx in prop_indices
+            or is_block_ignored_onomatopoeia(b, onomatopoeia_mode)
             or (skip_interjections and is_block_ignored_interjection(b, skip_interjections))
             or (max_font_size_pct > 0.0 and is_block_oversized_font(b, max_font_size_pct, img_w=img_w, img_h=img_h))
         ):

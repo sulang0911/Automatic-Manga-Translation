@@ -330,6 +330,8 @@ def _estimate_source_dialogue_size(
             candidates.append(max(12.0, (bw / float(n_lines)) * 0.88))
         elif n_lines == 1 and non_space_chars >= 2:
             candidates.append(max(12.0, bw * (0.81 if bh >= bw * 2.2 else 0.69)))
+            if non_space_chars >= 4:
+                candidates.append(max(12.0, bh / max(1.0, non_space_chars * 0.85)))
         elif n_lines == 1 and non_space_chars == 1:
             candidates.append(max(12.0, min(bw, bh) * 0.81))
         if non_space_chars >= 4:
@@ -341,6 +343,8 @@ def _estimate_source_dialogue_size(
             candidates.append(max(12.0, (bh / float(n_lines)) * 0.81))
         elif n_lines == 1 and non_space_chars >= 2:
             candidates.append(max(12.0, bh * (0.81 if bw >= bh * 2.2 else 0.69)))
+            if non_space_chars >= 4:
+                candidates.append(max(12.0, bw / max(1.0, non_space_chars * 0.85)))
         elif n_lines == 1 and non_space_chars == 1:
             candidates.append(max(12.0, min(bw, bh) * 0.81))
         if non_space_chars >= 6:
@@ -1070,14 +1074,20 @@ class TypographyEngine:
             col_ok = comp[vy1:vy2, :].all(axis=0)
 
             sib_min_x, sib_max_x = 0, w
+            cx_i = (x1 + x2) * 0.5
             for j, (ox1, oy1, ox2, oy2) in enumerate(px_boxes):
                 if j == i:
                     continue
                 if oy1 < y2 + 4 and oy2 > y1 - 4:
+                    cx_j = (ox1 + ox2) * 0.5
                     if ox2 <= x1 + 2:
                         sib_min_x = max(sib_min_x, ox2 + 4)
                     elif ox1 >= x2 - 2:
                         sib_max_x = min(sib_max_x, ox1 - 4)
+                    elif cx_j < cx_i:
+                        sib_min_x = max(sib_min_x, x1)
+                    elif cx_j > cx_i:
+                        sib_max_x = min(sib_max_x, x2)
 
             lim_l = max(0, x1 - grow_x_px)
             scan_l = max(0, lim_l - pad_margin)
@@ -1103,14 +1113,20 @@ class TypographyEngine:
                 row_ok = comp[:, hx1:hx2].all(axis=1)
 
                 sib_min_y, sib_max_y = 0, h
+                cy_i = (y1 + y2) * 0.5
                 for j, (ox1, oy1, ox2, oy2) in enumerate(px_boxes):
                     if j == i:
                         continue
                     if ox1 < nx2 + 4 and ox2 > nx1 - 4:
+                        cy_j = (oy1 + oy2) * 0.5
                         if oy2 <= y1 + 2:
                             sib_min_y = max(sib_min_y, oy2 + 4)
                         elif oy1 >= y2 - 2:
                             sib_max_y = min(sib_max_y, oy1 - 4)
+                        elif cy_j < cy_i:
+                            sib_min_y = max(sib_min_y, y1)
+                        elif cy_j > cy_i:
+                            sib_max_y = min(sib_max_y, y2)
 
                 grow_y_px = int(max(bh * max_grow_y, 18))
                 lim_t = max(0, y1 - grow_y_px)
@@ -1132,9 +1148,12 @@ class TypographyEngine:
             for j, (ox1, oy1, ox2, oy2) in enumerate(px_boxes):
                 if j == i:
                     continue
-                if not (nx2 <= ox1 - 4 or nx1 >= ox2 + 4 or ny2 <= oy1 - 4 or ny1 >= oy2 + 4):
-                    orig_overlaps = not (x2 <= ox1 - 4 or x1 >= ox2 + 4 or y2 <= oy1 - 4 or y1 >= oy2 + 4)
-                    if not orig_overlaps:
+                new_ix = max(0, min(nx2, ox2 + 4) - max(nx1, ox1 - 4))
+                new_iy = max(0, min(ny2, oy2 + 4) - max(ny1, oy1 - 4))
+                if new_ix > 0 and new_iy > 0:
+                    orig_ix = max(0, min(x2, ox2 + 4) - max(x1, ox1 - 4))
+                    orig_iy = max(0, min(y2, oy2 + 4) - max(y1, oy1 - 4))
+                    if (new_ix * new_iy) > (orig_ix * orig_iy):
                         nx1, ny1, nx2, ny2 = x1, y1, x2, y2
                         break
 
@@ -1502,6 +1521,8 @@ class TypographyEngine:
                 "eff_bubble_shape": eff_bubble_shape, "is_sfx": is_sfx,
                 "needs_auto_fit": needs_auto_fit,
                 "est_src_fs": est_src_fs, "raw_src_fs": raw_src_fs, "is_anchor": is_anchor,
+                "is_expanded": is_expanded,
+                "spacious_boosted": False,
                 "is_body_tier": False, "font_size": eff_min,
                 "emphasis_level": 0,
                 "v_layout": self.vertical_layout,
@@ -1590,6 +1611,47 @@ class TypographyEngine:
                     block_target = min(hard_max, max(page_target_fs * 1.16, it["raw_src_fs"] * scale_val))
                 elif it["is_body_tier"]:
                     block_target = page_target_fs
+                    # Spacious big-bubble optical fill boost: prevent large roomy speech bubbles
+                    # (especially when Chinese translation is shorter than Japanese or small side
+                    # bubbles pull down page_baseline_1x) from rendering tiny text inside a vast
+                    # empty oval. Scales monotonically with scale_val and respects est_src_fs.
+                    n_tr = len(re.sub(r"\s+", "", it["render_text"] or ""))
+                    is_light_bg = True
+                    bg_h = (getattr(block, "bg_color_override", None) or getattr(block, "bg_color", None) or "").strip()
+                    if bg_h.startswith("#") and len(bg_h) >= 7:
+                        try:
+                            is_light_bg = (
+                                0.299 * int(bg_h[1:3], 16) + 0.587 * int(bg_h[3:5], 16) + 0.114 * int(bg_h[5:7], 16)
+                            ) >= 185.0
+                        except ValueError:
+                            pass
+                    is_roomy_container = it["is_expanded"] or (
+                        is_light_bg and it["is_vertical"] and n_tr >= 6 and it["box_w_eff"] >= page_baseline_1x * 3.0
+                    )
+                    if is_roomy_container and n_tr >= 2 and it["est_src_fs"] >= page_baseline_1x * 0.80:
+                        cell_k = (
+                            self.vertical_layout.char_spacing_ratio * self.vertical_layout.column_spacing_ratio
+                            if it["is_vertical"] else it["base_line_spacing"]
+                        )
+                        px_b, py_b = self.auto_fit_engine.calculate_padding(
+                            float(it["box_w_eff"]), float(it["box_h_eff"]), bubble_shape=it["eff_bubble_shape"]
+                        )
+                        avail_area = max(
+                            1.0,
+                            max(4.0, float(it["box_w_eff"]) - 2.0 * px_b) * max(4.0, float(it["box_h_eff"]) - 2.0 * py_b),
+                        )
+                        fill_at_pt = (n_tr * block_target * block_target * cell_k) / avail_area
+                        if fill_at_pt < 0.48:
+                            want_fs = math.sqrt((0.52 * avail_area) / max(1.0, n_tr * cell_k))
+                            cap_fs = min(
+                                hard_max,
+                                max(block_target, it["est_src_fs"] * (scale_val * 1.38)),
+                                block_target * 1.42,
+                            )
+                            boosted_target = max(block_target, min(want_fs, cap_fs))
+                            if boosted_target > block_target + 1.0:
+                                block_target = boosted_target
+                                it["spacious_boosted"] = True
                 else:
                     block_target = min(hard_max, max(eff_min, it["raw_src_fs"] * scale_val))
                 fit_res = self.auto_fit_engine.fit_text(
@@ -1622,6 +1684,8 @@ class TypographyEngine:
                 if max(body_sizes) > body_cap + 0.5:
                     re_cap = max(eff_min, body_cap)
                     for it in body_items:
+                        if it["spacious_boosted"]:
+                            continue
                         if it["font_size"] > re_cap + 0.5:
                             re_fit = self.auto_fit_engine.fit_text(
                                 text=it["render_text"],

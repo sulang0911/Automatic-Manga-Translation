@@ -81,13 +81,21 @@ def is_background_uniform(crop: np.ndarray, std_thresh: float = 16.0) -> bool:
         med_lum = float(np.median(border_gray))
         # Exclude pixels that deviate strongly from median background (i.e. text strokes)
         bg_candidates = gray[np.abs(gray.astype(np.float32) - med_lum) < 35.0]
-        if len(bg_candidates) > 20 and float(np.std(bg_candidates)) > 9.5:
-            return False
+        if len(bg_candidates) > 20:
+            if float(np.std(bg_candidates)) > 9.5:
+                return False
+            p95, p05 = np.percentile(bg_candidates, [95, 5])
+            if float(p95 - p05) > 24.0:
+                return False
 
     return True
 
 
-def get_stroked_text_mask(crop: np.ndarray, img_max_dim: Optional[int] = None) -> Optional[np.ndarray]:
+def get_stroked_text_mask(
+    crop: np.ndarray,
+    img_max_dim: Optional[int] = None,
+    seed_roi: Optional[Tuple[int, int, int, int]] = None,
+) -> Optional[np.ndarray]:
     """
     Extracts a precise binary mask of stroked/outlined text (e.g. black text with white outline,
     or red/cyan text with white/dark outline) on non-uniform 3D/CG backgrounds.
@@ -179,6 +187,21 @@ def get_stroked_text_mask(crop: np.ndarray, img_max_dim: Optional[int] = None) -
             near_large = cv2.dilate(large_dark, k_prox)
             dark_for_seed = cv2.bitwise_or(large_dark, cv2.bitwise_and(dark, near_large))
 
+    # Anchor glyph stroke seeds to seed_roi (+ small glyph-overhang margin) when called on a
+    # wide halo-padded crop so external artwork (eyes, pupils, panel borders) never seeds new text.
+    seed_mask: Optional[np.ndarray] = None
+    if seed_roi is not None:
+        h_c, w_c = gray.shape[:2]
+        sx1, sy1, sx2, sy2 = [int(v) for v in seed_roi]
+        pad_seed = max(4, min(12, int(round(3.0 * s_dim))))
+        seed_mask = np.zeros((h_c, w_c), dtype=np.uint8)
+        seed_mask[
+            max(0, sy1 - pad_seed):min(h_c, sy2 + pad_seed),
+            max(0, sx1 - pad_seed):min(w_c, sx2 + pad_seed),
+        ] = 255
+        dark_for_seed = cv2.bitwise_and(dark_for_seed, seed_mask)
+        text_chroma = cv2.bitwise_and(text_chroma, seed_mask)
+
     # Coupled dark+bright or chromatic-glyph+bright strokes
     coupled_dark = cv2.bitwise_and(dark_for_seed, bright_dil)
     coupled_chroma = cv2.bitwise_and(text_chroma, bright_dil)
@@ -223,6 +246,8 @@ def get_stroked_text_mask(crop: np.ndarray, img_max_dim: Optional[int] = None) -
         # then extend only where an actual bright outer-glow ramp lifts above local surrounding background.
         dark_dil = cv2.dilate(cv2.bitwise_or(dark_for_seed, text_chroma), k_couple)
         coupled_bright = cv2.bitwise_and(bright, dark_dil)
+        if seed_mask is not None:
+            coupled_bright = cv2.bitwise_and(coupled_bright, seed_mask)
         core_seeds = cv2.bitwise_or(coupled_dark, cv2.bitwise_or(coupled_bright, coupled_chroma))
 
         fill_r = max(3, min(5, int(round(2.0 * s_eff))))
@@ -235,6 +260,55 @@ def get_stroked_text_mask(crop: np.ndarray, img_max_dim: Optional[int] = None) -
         edge_r = max(2, min(3, int(round(1.5 * min(s_eff, 2.5)))))
         k_edge = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (edge_r * 2 + 1, edge_r * 2 + 1))
         mask = cv2.dilate(glyph_core, k_edge)
+
+        # Capture full thick white outlines/halos on high-res manga scans (up to ~56px on 6K-8K)
+        # by following bright outline pixels (>=232) connected to dark glyph cores within a
+        # resolution-proportional radius, without flooding into white walls or mid-tone art.
+        if np.any(core_dark) and np.any(core_bright):
+            s_full = (
+                max(1.0, min(6.5, float(img_max_dim) / 1024.0))
+                if (img_max_dim is not None and img_max_dim > 0)
+                else s_dim
+            )
+            max_halo_r = max(12.0, min(56.0, 8.5 * s_full))
+            dt_dark = cv2.distanceTransform(cv2.bitwise_not(core_dark), cv2.DIST_L2, 3)
+            near_halo_bright = ((gray >= 232) & (dt_dark <= max_halo_r)).astype(np.uint8) * 255
+            if np.any(near_halo_bright):
+                seed_dil = cv2.dilate(
+                    cv2.bitwise_or(core_dark, core_bright),
+                    cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
+                )
+                n_hc, h_lbl, h_stats, _ = cv2.connectedComponentsWithStats(near_halo_bright)
+                h_c, w_c = gray.shape[:2]
+                crop_area_h = float(h_c * w_c)
+                attached_halo = np.zeros_like(near_halo_bright)
+                attached_outer_halo = np.zeros_like(near_halo_bright)
+                for hcid in range(1, n_hc):
+                    comp_h = (h_lbl == hcid)
+                    if not np.any(comp_h & (seed_dil > 0)):
+                        continue
+                    hx, hy, hw, hh, harea = [int(v) for v in h_stats[hcid]]
+                    touches_outer = (hx == 0 or hy == 0 or hx + hw >= w_c or hy + hh >= h_c)
+                    if harea > crop_area_h * 0.65:
+                        attached_outer_halo[comp_h & (dt_dark <= max(10.0, 4.5 * s_full))] = 255
+                    elif touches_outer and seed_mask is not None:
+                        # Bright region exits the padded crop (e.g. white sclera/face/sky):
+                        # keep full halo inside seed_roi, cap expansion outside seed_roi.
+                        attached_halo[comp_h & (seed_mask > 0)] = 255
+                        attached_outer_halo[comp_h & (seed_mask == 0) & (dt_dark <= max(10.0, 2.5 * s_full))] = 255
+                    else:
+                        attached_halo[comp_h] = 255
+                aa_r = max(2, min(12, int(round(1.8 * s_full))))
+                if np.any(attached_halo):
+                    k_aa = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (aa_r * 2 + 1, aa_r * 2 + 1))
+                    mask = cv2.bitwise_or(mask, cv2.dilate(attached_halo, k_aa))
+                if np.any(attached_outer_halo):
+                    aa_r_ext = max(2, min(4, int(round(0.6 * s_full))))
+                    k_aa_ext = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (aa_r_ext * 2 + 1, aa_r_ext * 2 + 1))
+                    ext_exp = cv2.dilate(attached_outer_halo, k_aa_ext)
+                    if seed_mask is not None:
+                        ext_exp[(seed_mask == 0) & (gray < 140)] = 0
+                    mask = cv2.bitwise_or(mask, ext_exp)
 
         k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         if np.any(core_bright):
@@ -627,8 +701,14 @@ def _strip_exterior_bubble_border_arcs(
     px_max: int,
     py_max: int,
     eff_bgr: np.ndarray,
+    poly_mask: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Removes border-clipping bubble outline arcs whose outer edge lies outside the bubble fill."""
+    """
+    Removes speech-bubble outlines, panel borders, and exterior line art clipped by a text box:
+    1) Corner/perimeter arcs whose exterior side differs in color from the bubble fill.
+    2) Any border-touching dark contour that continues substantially outside the box (even when
+       both sides of the outline are white, e.g. touching white bubbles or white page margins).
+    """
     h_img, w_img = image.shape[:2]
     ch_c, cw_c = tm.shape[:2]
     n_cc, labels, stats, _ = cv2.connectedComponentsWithStats(tm)
@@ -642,41 +722,97 @@ def _strip_exterior_bubble_border_arcs(
     border_strip[:, :m] = True
     border_strip[:, -m:] = True
 
+    poly_edge: Optional[np.ndarray] = None
+    if poly_mask is not None and poly_mask.shape[:2] == (ch_c, cw_c):
+        poly_bin = (poly_mask > 0).astype(np.uint8) * 255
+        k_pe = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+        poly_edge = (poly_bin > 0) & (cv2.erode(poly_bin, k_pe) == 0)
+
     cleaned = tm.copy()
     max_span_lim = max(ch_c, cw_c) * 0.42
+    remaining_border_cids: List[int] = []
     for cid in range(1, n_cc):
         cx, cy, cw, ch, area = [int(v) for v in stats[cid]]
         t_left = (cx == 0)
         t_right = (cx + cw >= cw_c)
         t_top = (cy == 0)
         t_bot = (cy + ch >= ch_c)
-        if not (t_left or t_right or t_top or t_bot):
+        comp = (labels == cid)
+        touches_rect = (t_left or t_right or t_top or t_bot)
+        touches_poly = bool(poly_edge is not None and np.any(comp & poly_edge))
+        if not (touches_rect or touches_poly):
             continue
         touches_2adj = (t_left or t_right) and (t_top or t_bot)
-        comp = (labels == cid)
         bfrac = float(np.count_nonzero(comp & border_strip)) / max(1, area)
-        if not ((touches_2adj and max(cw, ch) <= max_span_lim) or bfrac >= 0.85):
-            continue
+        stripped = False
+        if touches_rect and ((touches_2adj and max(cw, ch) <= max_span_lim) or bfrac >= 0.85):
+            # Confirm the neighboring exterior pixels outside this touched edge differ from bubble fill
+            # so real glyphs touching a tight box edge inside the bubble are never stripped.
+            ext_samples = []
+            gx1, gy1 = px_min + cx, py_min + cy
+            gx2, gy2 = gx1 + cw, gy1 + ch
+            if t_top and py_min > 0:
+                ext_samples.append(image[max(0, py_min - 3):py_min, max(0, gx1):min(w_img, gx2)].reshape(-1, 3))
+            if t_bot and py_max < h_img:
+                ext_samples.append(image[py_max:min(h_img, py_max + 3), max(0, gx1):min(w_img, gx2)].reshape(-1, 3))
+            if t_left and px_min > 0:
+                ext_samples.append(image[max(0, gy1):min(h_img, gy2), max(0, px_min - 3):px_min].reshape(-1, 3))
+            if t_right and px_max < w_img:
+                ext_samples.append(image[max(0, gy1):min(h_img, gy2), px_max:min(w_img, px_max + 3)].reshape(-1, 3))
+            non_empty = [s for s in ext_samples if len(s) > 0]
+            if non_empty:
+                ext_med = np.median(np.concatenate(non_empty, axis=0), axis=0).astype(np.float32)
+                if float(np.max(np.abs(ext_med - eff_bgr))) > 35.0:
+                    cleaned[comp] = 0
+                    stripped = True
+        if not stripped:
+            remaining_border_cids.append(cid)
 
-        # Confirm the neighboring exterior pixels outside this touched edge differ from bubble fill
-        # so real glyphs touching a tight box edge inside the bubble are never stripped.
-        ext_samples = []
-        gx1, gy1 = px_min + cx, py_min + cy
-        gx2, gy2 = gx1 + cw, gy1 + ch
-        if t_top and py_min > 0:
-            ext_samples.append(image[max(0, py_min - 3):py_min, max(0, gx1):min(w_img, gx2)].reshape(-1, 3))
-        if t_bot and py_max < h_img:
-            ext_samples.append(image[py_max:min(h_img, py_max + 3), max(0, gx1):min(w_img, gx2)].reshape(-1, 3))
-        if t_left and px_min > 0:
-            ext_samples.append(image[max(0, gy1):min(h_img, gy2), max(0, px_min - 3):px_min].reshape(-1, 3))
-        if t_right and px_max < w_img:
-            ext_samples.append(image[max(0, gy1):min(h_img, gy2), px_max:min(w_img, px_max + 3)].reshape(-1, 3))
-        non_empty = [s for s in ext_samples if len(s) > 0]
-        if not non_empty:
-            continue
-        ext_med = np.median(np.concatenate(non_empty, axis=0), axis=0).astype(np.float32)
-        if float(np.max(np.abs(ext_med - eff_bgr))) > 35.0:
-            cleaned[comp] = 0
+    # Exterior-contour continuity guard: protect speech-bubble outlines and panel borders
+    # that cut across the box and continue well outside it (even on white-on-white margins
+    # or between touching white speech bubbles).
+    if remaining_border_cids and (px_min > 0 or py_min > 0 or px_max < w_img or py_max < h_img):
+        pad = min(400, max(96, int(round(0.65 * max(cw_c, ch_c)))))
+        wx1, wy1 = max(0, px_min - pad), max(0, py_min - pad)
+        wx2, wy2 = min(w_img, px_max + pad), min(h_img, py_max + pad)
+        bgr_int = (int(round(eff_bgr[0])), int(round(eff_bgr[1])), int(round(eff_bgr[2])))
+        win_tm = get_text_mask(image[wy1:wy2, wx1:wx2], bgr_int, threshold=20)
+        _, w_lbl, w_stats, _ = cv2.connectedComponentsWithStats(win_tm)
+        lx0, ly0 = px_min - wx1, py_min - wy1
+        lx1, ly1 = px_max - wx1, py_max - wy1
+        win_h, win_w = win_tm.shape[:2]
+        inner_w_lbl = w_lbl[ly0:ly1, lx0:lx1]
+        min_reach = max(12, min(48, int(round(0.28 * min(cw_c, ch_c)))))
+
+        for cid in remaining_border_cids:
+            comp = (labels == cid)
+            w_vals = inner_w_lbl[comp]
+            w_pos = w_vals[w_vals > 0]
+            if w_pos.size == 0:
+                continue
+            w_cid = int(np.bincount(w_pos).argmax())
+            wx, wy, ww, wh, w_area = [int(v) for v in w_stats[w_cid]]
+            in_px = int(np.count_nonzero(inner_w_lbl == w_cid))
+            out_px = w_area - in_px
+            out_reach = max(lx0 - wx, ly0 - wy, (wx + ww) - lx1, (wy + wh) - ly1)
+            out_sides = (
+                int(lx0 - wx >= 8)
+                + int(ly0 - wy >= 8)
+                + int((wx + ww) - lx1 >= 8)
+                + int((wy + wh) - ly1 >= 8)
+            )
+            touches_win_outer = (
+                (wx <= 1 and wx1 > 0)
+                or (wy <= 1 and wy1 > 0)
+                or (wx + ww >= win_w - 1 and wx2 < w_img)
+                or (wy + wh >= win_h - 1 and wy2 < h_img)
+            )
+            if out_reach >= min_reach and (
+                out_px >= max(in_px * 1.5, 180)
+                or ((touches_win_outer or out_sides >= 2) and out_px >= max(in_px * 0.75, 180))
+            ):
+                cleaned[comp] = 0
+
     return cleaned
 
 
@@ -706,6 +842,7 @@ def extract_coherent_bubble_text_mask(
     perim_arr = np.array(perim_bgr, dtype=np.float32)
     eff_bgr = perim_arr
     eff_dom = float(np.mean(np.max(np.abs(c_f - perim_arr), axis=2) < 32.0))
+    is_corner_grazed_white_oval = False
 
     if h >= 10 and w >= 10:
         iy1, iy2 = max(1, h // 5), min(h - 1, (h * 4) // 5)
@@ -714,7 +851,26 @@ def extract_coherent_bubble_text_mask(
         inner_dom = float(np.mean(np.max(np.abs(c_f - inner_bgr), axis=2) < 32.0))
         perim_exact = float(np.mean(np.max(np.abs(c_f - perim_arr), axis=2) < 12.0))
         inner_exact = float(np.mean(np.max(np.abs(c_f - inner_bgr), axis=2) < 12.0))
-        if inner_dom >= 0.55 and ((eff_dom < 0.55 and inner_dom > eff_dom + 0.12) or (inner_exact > perim_exact + 0.15)):
+        inner_lum = float(0.299 * inner_bgr[2] + 0.587 * inner_bgr[1] + 0.114 * inner_bgr[0])
+        perim_lum = float(0.299 * perim_arr[2] + 0.587 * perim_arr[1] + 0.114 * perim_arr[0])
+        # Never let a bright white text outline/halo inside the crop hijack a darker non-white
+        # artwork perimeter when stroked text is present, UNLESS the crop is a corner-grazed
+        # white oval speech bubble (>= 3 cardinal mid-edge strips white while perimeter median
+        # is pulled darker by non-white corners outside the oval).
+        is_corner_grazed_white_oval = False
+        if inner_lum >= 220.0 and perim_lum < inner_lum - 25.0 and h >= 12 and w >= 12:
+            m_t = float(np.median(cv2.cvtColor(crop[:2, w // 3:(2 * w) // 3], cv2.COLOR_BGR2GRAY))) >= 220.0
+            m_b = float(np.median(cv2.cvtColor(crop[-2:, w // 3:(2 * w) // 3], cv2.COLOR_BGR2GRAY))) >= 220.0
+            m_l = float(np.median(cv2.cvtColor(crop[h // 3:(2 * h) // 3, :2], cv2.COLOR_BGR2GRAY))) >= 220.0
+            m_r = float(np.median(cv2.cvtColor(crop[h // 3:(2 * h) // 3, -2:], cv2.COLOR_BGR2GRAY))) >= 220.0
+            is_corner_grazed_white_oval = (int(m_t) + int(m_b) + int(m_l) + int(m_r)) >= 3
+        halo_hijack = (
+            (stroked_mask_in_crop is not None)
+            and (inner_lum >= 220.0)
+            and (perim_lum < inner_lum - 25.0)
+            and not is_corner_grazed_white_oval
+        )
+        if not halo_hijack and inner_dom >= 0.55 and ((eff_dom < 0.55 and inner_dom > eff_dom + 0.12) or (inner_exact > perim_exact + 0.15)):
             eff_bgr, eff_dom = inner_bgr, inner_dom
 
     gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
@@ -747,7 +903,9 @@ def extract_coherent_bubble_text_mask(
     tm = get_text_mask(crop, bgr_tuple, threshold=threshold)
     if poly_mask is not None:
         tm = cv2.bitwise_and(tm, poly_mask)
-    tm_clean = _strip_exterior_bubble_border_arcs(image, tm, px_min, py_min, px_max, py_max, eff_bgr)
+    tm_clean = _strip_exterior_bubble_border_arcs(
+        image, tm, px_min, py_min, px_max, py_max, eff_bgr, poly_mask=poly_mask
+    )
 
     # Strong foreground glyphs inside the bubble (excludes subtle translucent texture ripples)
     strong_diff = np.max(np.abs(crop.astype(np.int32) - np.array(bgr_tuple, dtype=np.int32)), axis=2) > 42
@@ -781,6 +939,26 @@ def extract_coherent_bubble_text_mask(
     sm_cov = float(np.count_nonzero(fg_clean & (stroked_mask_in_crop > 0))) / float(fg_count)
     bg_masked = float(np.count_nonzero(bg_mask & (stroked_mask_in_crop > 0))) / float(max(1, bg_count))
     dark_core_px = int(np.count_nonzero(gray < max(2.0, eff_lum - 10.0)))
+
+    # Unboxed white-halo text floating over dark/gray/textured artwork has its white halo
+    # covered by stroked_mask (sm_cov >= 0.65 and bg_masked >= 0.50) while the exterior
+    # ring outside the halo is non-white artwork (not a white speech bubble) and the crop is
+    # not a corner-grazed white oval speech bubble. Never let flat_white_bubble /
+    # flooded_mono_bubble hijack it into a solid white patch!
+    if eff_lum >= 225.0 and sm_cov >= 0.65 and bg_masked >= 0.50 and not is_corner_grazed_white_oval:
+        h_img_r, w_img_r = image.shape[:2]
+        pad_ext = max(16, min(56, int(round(max(h_img_r, w_img_r) * 0.007))))
+        ex1_r, ey1_r = max(0, px_min - pad_ext), max(0, py_min - pad_ext)
+        ex2_r, ey2_r = min(w_img_r, px_max + pad_ext), min(h_img_r, py_max + pad_ext)
+        ext_roi = image[ey1_r:ey2_r, ex1_r:ex2_r]
+        if ext_roi.size > 0:
+            ext_gray = cv2.cvtColor(ext_roi, cv2.COLOR_BGR2GRAY) if ext_roi.ndim == 3 else ext_roi
+            ext_m = np.ones_like(ext_gray, dtype=bool)
+            ext_m[py_min - ey1_r:py_max - ey1_r, px_min - ex1_r:px_max - ex1_r] = False
+            ext_vals = ext_gray[ext_m]
+            if ext_vals.size > 16 and float(np.mean(ext_vals >= 225)) < 0.65:
+                return None
+
     flooded_mono_bubble = (bg_masked > 0.55) and ((eff_lum < 68.0 and dark_core_px < 10) or eff_lum > 185.0)
     flat_white_bubble = (eff_lum >= 225.0 and is_flat_solid)
     if sm_cov < 0.50 or flooded_mono_bubble or dense_white_bubble or flat_white_bubble:

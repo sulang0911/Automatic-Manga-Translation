@@ -274,13 +274,14 @@ def erase_unboxed_text_block(
         and ((border_std < 14.0) or (bg_lum > 225 and border_std < 20.0) or (bg_lum < 40 and border_std < 14.0))
     )
 
-    # On non-uniform 3D/CG backgrounds, guarantee at least 10px expansion around OCR box
-    # so white text strokes touching the box edge are never clipped by barrier checks
+    # On non-uniform 3D/CG/shaded backgrounds, guarantee resolution-adaptive expansion around
+    # OCR box so thick white text outlines/halos are never clipped by barrier checks.
     if not is_uniform:
-        exp_x_min = min(exp_x_min, max(0, px_min - 10))
-        exp_y_min = min(exp_y_min, max(0, py_min - 10))
-        exp_x_max = max(exp_x_max, min(w_img, px_max + 10))
-        exp_y_max = max(exp_y_max, min(h_img, py_max + 10))
+        pad_u = max(12, min(64, int(round(max(h_img, w_img) * 0.007))))
+        exp_x_min = min(exp_x_min, max(0, px_min - pad_u))
+        exp_y_min = min(exp_y_min, max(0, py_min - pad_u))
+        exp_x_max = max(exp_x_max, min(w_img, px_max + pad_u))
+        exp_y_max = max(exp_y_max, min(h_img, py_max + pad_u))
         crop = image[exp_y_min:exp_y_max, exp_x_min:exp_x_max].copy()
         crop_gray = gray_full[exp_y_min:exp_y_max, exp_x_min:exp_x_max]
 
@@ -290,7 +291,11 @@ def erase_unboxed_text_block(
         extract_coherent_bubble_text_mask,
     )
     stroked_mask = (
-        get_stroked_text_mask(crop, img_max_dim=max(h_img, w_img))
+        get_stroked_text_mask(
+            crop,
+            img_max_dim=max(h_img, w_img),
+            seed_roi=(px_min - exp_x_min, py_min - exp_y_min, px_max - exp_x_min, py_max - exp_y_min),
+        )
         if (not is_uniform and crop.ndim == 3)
         else None
     )

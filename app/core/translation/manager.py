@@ -133,6 +133,7 @@ class TranslationManager:
         progress_callback: Optional[Callable[[int, str], None]] = None,
         onomatopoeia_mode: str = "normal",
         skip_interjections: bool = False,
+        skip_in_scene_props: bool = True,
     ) -> List[Any]:
         """Unified translation entry point with format conversion and fallback handling."""
         provider = self.get_active_provider()
@@ -180,12 +181,18 @@ class TranslationManager:
             except Exception:
                 pass
 
-        # Separate blocks with actual text (and non-ignored onomatopoeia / interjections) from skipped blocks
-        from app.core.pipeline.utils import is_block_ignored_interjection, is_block_ignored_onomatopoeia
+        # Separate blocks with actual text (and non-ignored onomatopoeia / interjections / in-scene props) from skipped blocks
+        from app.core.pipeline.utils import (
+            detect_in_scene_prop_block_indices,
+            is_block_ignored_interjection,
+            is_block_ignored_onomatopoeia,
+        )
+        prop_indices = detect_in_scene_prop_block_indices(tb_blocks) if skip_in_scene_props else set()
         active_blocks: List[TranslationBlock] = []
-        for b in tb_blocks:
+        for idx, b in enumerate(tb_blocks):
             if (
-                not (b.original_text and b.original_text.strip())
+                idx in prop_indices
+                or not (b.original_text and b.original_text.strip())
                 or is_block_ignored_onomatopoeia(b, onomatopoeia_mode)
                 or is_block_ignored_interjection(b, skip_interjections)
             ):
@@ -195,8 +202,8 @@ class TranslationManager:
 
         def _finalize_blocks(result_blocks: List[TranslationBlock]) -> List[Any]:
             from app.core.pipeline.utils import post_process_translated_text
-            for rb in result_blocks:
-                if is_block_ignored_onomatopoeia(rb, onomatopoeia_mode) or is_block_ignored_interjection(rb, skip_interjections):
+            for idx, rb in enumerate(result_blocks):
+                if idx in prop_indices or is_block_ignored_onomatopoeia(rb, onomatopoeia_mode) or is_block_ignored_interjection(rb, skip_interjections):
                     rb.translated_text = ""
                 elif rb.translated_text:
                     rb.translated_text = post_process_translated_text(
@@ -581,8 +588,12 @@ class TranslationManager:
         ja_self_counts: Counter = Counter()
         ja_self_pages: Dict[str, set] = defaultdict(set)
         en_counts: Counter = Counter()
+        from app.core.pipeline.utils import detect_in_scene_prop_block_indices
         for page_idx, blks in enumerate(pages_blocks):
-            for b in (blks or []):
+            prop_indices = detect_in_scene_prop_block_indices(blks)
+            for b_idx, b in enumerate(blks or []):
+                if b_idx in prop_indices:
+                    continue
                 txt = (b.original_text if isinstance(b, TranslationBlock) else (b.get("original_text") or "")).strip()
                 if not txt:
                     continue
@@ -693,6 +704,7 @@ class TranslationManager:
         max_chars_per_batch: int = 600,
         progress_callback: Optional[Callable[[int, str], None]] = None,
         skip_interjections: bool = False,
+        skip_in_scene_props: bool = True,
     ) -> List[List[Any]]:
         """
         Translates multiple consecutive pages while batching adjacent pages into shared LLM
@@ -711,11 +723,16 @@ class TranslationManager:
                     progress_callback=progress_callback,
                     onomatopoeia_mode=onomatopoeia_mode,
                     skip_interjections=skip_interjections,
+                    skip_in_scene_props=skip_in_scene_props,
                 )
             ]
 
         provider = self.get_active_provider()
-        from app.core.pipeline.utils import is_block_ignored_interjection, is_block_ignored_onomatopoeia
+        from app.core.pipeline.utils import (
+            detect_in_scene_prop_block_indices,
+            is_block_ignored_interjection,
+            is_block_ignored_onomatopoeia,
+        )
         from app.core.translation.prompt_templates import normalize_source_lang
 
         reading_mode = "manga_rtl"
@@ -752,10 +769,12 @@ class TranslationManager:
                 except Exception:
                     pass
 
+            prop_indices = detect_in_scene_prop_block_indices(tb_blocks) if skip_in_scene_props else set()
             active_blocks: List[TranslationBlock] = []
-            for b in tb_blocks:
+            for idx, b in enumerate(tb_blocks):
                 if (
-                    not (b.original_text and b.original_text.strip())
+                    idx in prop_indices
+                    or not (b.original_text and b.original_text.strip())
                     or is_block_ignored_onomatopoeia(b, onomatopoeia_mode)
                     or is_block_ignored_interjection(b, skip_interjections)
                 ):
@@ -769,6 +788,7 @@ class TranslationManager:
                 "tb_blocks": tb_blocks,
                 "active": active_blocks,
                 "chars": active_chars,
+                "prop_indices": prop_indices,
             })
 
         # Local demonstration mode when API key is empty on non-local remote providers
@@ -903,8 +923,9 @@ class TranslationManager:
         outputs: List[List[Any]] = []
         for rec in page_records:
             tb_blocks = rec["tb_blocks"]
-            for rb in tb_blocks:
-                if is_block_ignored_onomatopoeia(rb, onomatopoeia_mode) or is_block_ignored_interjection(rb, skip_interjections):
+            prop_indices = rec["prop_indices"]
+            for idx, rb in enumerate(tb_blocks):
+                if idx in prop_indices or is_block_ignored_onomatopoeia(rb, onomatopoeia_mode) or is_block_ignored_interjection(rb, skip_interjections):
                     rb.translated_text = ""
                 elif rb.translated_text:
                     rb.translated_text = post_process_translated_text(

@@ -72,11 +72,11 @@ def blend_inpainted_image(original_img: np.ndarray, inpainted_img: np.ndarray, m
     blended_roi = np.clip(blended_roi, 0, 255).astype(np.uint8)
     del alpha_3d
 
-    # Inverted dark/mid-tone background protection:
-    # Ensure Gaussian alpha feathering does NOT bleed original bright text edge pixels into dark/mid-tone regions
+    # Inverted dark/mid-tone/gray background protection:
+    # Ensure Gaussian alpha feathering does NOT bleed original bright white text halos into shaded regions
     orig_gray = cv2.cvtColor(orig_roi, cv2.COLOR_BGR2GRAY)
     inpaint_gray = cv2.cvtColor(inp_roi, cv2.COLOR_BGR2GRAY)
-    dark_inpaint = inpaint_gray < 140
+    dark_inpaint = inpaint_gray < 225
     bright_orig = orig_gray > (inpaint_gray + 15)
     bleed_mask = (alpha > 0.05) & dark_inpaint & bright_orig
     blended_roi[bleed_mask] = inp_roi[bleed_mask]
@@ -151,7 +151,8 @@ def _fill_flat_bubble_with_overhang(
 
     dilated = dilate_mask(merged, dil_pixels)
     if np.any(protect):
-        dilated[protect > 0] = 0
+        aa_protect = cv2.dilate(protect, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)))
+        dilated[(protect > 0) | ((aa_protect > 0) & (merged == 0))] = 0
 
     qr_ov = qr_mask[oy1:oy2, ox1:ox2]
     ov_crop[(dilated == 255) & (qr_ov == 0)] = fill_color
@@ -193,7 +194,8 @@ class InpaintEngine:
                 manual_mask: Optional[np.ndarray] = None,
                 onomatopoeia_mode: str = "normal",
                 max_font_size_pct: float = 0.0,
-                skip_interjections: bool = False, **kwargs) -> np.ndarray:
+                skip_interjections: bool = False,
+                skip_in_scene_props: bool = True, **kwargs) -> np.ndarray:
         if image is None or image.size == 0 or not blocks:
             return image.copy() if image is not None else None
 
@@ -218,6 +220,10 @@ class InpaintEngine:
         base_dim = max(h_img, w_img)
 
         from app.core.inpaint.unboxed_text_eraser import is_unboxed_text_block, erase_unboxed_text_block
+        prop_indices: set = set()
+        if skip_in_scene_props and len(blocks) >= 2:
+            from app.core.pipeline.utils import detect_in_scene_prop_block_indices
+            prop_indices = detect_in_scene_prop_block_indices(blocks, img_w=w_img, img_h=h_img)
 
         total_blocks = len(blocks)
         for idx, block in enumerate(blocks):
@@ -227,6 +233,10 @@ class InpaintEngine:
             block_type = block.get("type", "bubble") if isinstance(block, dict) else getattr(block, "type", "bubble")
             erase_override = block.get("force_erase", False) if isinstance(block, dict) else getattr(block, "force_erase", False)
             has_trans = bool(block.get("translated_text", "") if isinstance(block, dict) else getattr(block, "translated_text", ""))
+
+            # Skip in-scene tables, questionnaires, and held book/newspaper pages (unless force_erase=True)
+            if idx in prop_indices and not erase_override:
+                continue
 
             # Only skip if explicitly configured to ignore onomatopoeia AND not forced to erase AND has no translation
             if block_type == "onomatopoeia" and onomatopoeia_mode == "ignore" and not erase_override and not has_trans:
@@ -366,14 +376,18 @@ class InpaintEngine:
                     base_mask, fill_color, adaptive_dil,
                 )
             else:
-                pad_s = max(10, min(20, int(round(w_img * 0.005))))
+                pad_s = max(12, min(64, int(round(max(h_img, w_img) * 0.007))))
                 epx_min = max(0, px_min - pad_s)
                 epy_min = max(0, py_min - pad_s)
                 epx_max = min(w_img, px_max + pad_s)
                 epy_max = min(h_img, py_max + pad_s)
                 exp_crop = erased_img[epy_min:epy_max, epx_min:epx_max]
                 eff_max_dim = max(h_img, w_img) if h_img <= w_img * 2.2 else max(w_img, int(round(w_img * 1.6)))
-                stroked_mask = get_stroked_text_mask(exp_crop, img_max_dim=eff_max_dim)
+                stroked_mask = get_stroked_text_mask(
+                    exp_crop,
+                    img_max_dim=eff_max_dim,
+                    seed_roi=(px_min - epx_min, py_min - epy_min, px_max - epx_min, py_max - epy_min),
+                )
                 stroked_in_crop = (
                     stroked_mask[(py_min - epy_min):(py_max - epy_min), (px_min - epx_min):(px_max - epx_min)]
                     if stroked_mask is not None
@@ -427,7 +441,7 @@ class InpaintEngine:
                 progress_callback(50, "正在执行深度智能背景修复与羽化消除...")
 
             dyn_feather = max(2, int(base_dim * 0.003)) if feather_radius <= 0 else feather_radius
-            pad_roi = max(48, dyn_feather * 4 + 16)
+            pad_roi = max(48, dyn_feather * 4 + 16, min(280, int(round(base_dim * 0.035))))
 
             # Group disjoint masked regions on large high-res pages (>1536px) into per-region ROIs
             # so each dialogue region runs LaMa near native resolution instead of full-page downscaling.

@@ -530,6 +530,7 @@ class OCREngine:
         vlm_conf_threshold: float = 0.72,
         vlm_llm_config: Any = None,
         max_font_size_pct: float = 0.0,
+        skip_in_scene_props: bool = True,
     ):
         self.engine_type = engine_type
         if self.engine_type == "cpu_paddle":
@@ -550,6 +551,7 @@ class OCREngine:
         self.vlm_conf_threshold = float(vlm_conf_threshold)
         self.vlm_llm_config = vlm_llm_config
         self.max_font_size_pct = max(0.0, float(max_font_size_pct))
+        self.skip_in_scene_props = bool(skip_in_scene_props)
 
         norm = self.normalize_lang(self.lang)
         if is_manual is not None:
@@ -1759,6 +1761,12 @@ class OCREngine:
                 angle=float(box.get("angle", 0.0) or 0.0)
             )
             tb_blocks.append(tb)
+
+        if self.skip_in_scene_props and len(tb_blocks) >= 2:
+            from app.core.pipeline.utils import detect_in_scene_prop_block_indices
+            prop_indices = detect_in_scene_prop_block_indices(tb_blocks, img_w=w_img, img_h=h_img)
+            if prop_indices:
+                tb_blocks = [tb for idx, tb in enumerate(tb_blocks) if idx not in prop_indices]
 
         # 4. Resolve reading order mode based on language / comic format
         eff_direction = reading_direction or getattr(self, "reading_direction", None)
