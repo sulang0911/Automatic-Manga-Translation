@@ -8,8 +8,11 @@ Deep learning neural inpainter using SimpleLama with:
 """
 import gc
 import logging
+import os
+import urllib.request
 from contextlib import nullcontext
-from typing import List, Optional, Callable
+from pathlib import Path
+from typing import List, Optional, Callable, Sequence, Union
 import cv2
 import numpy as np
 try:
@@ -31,6 +34,114 @@ from app.core.inpaint.color_analyzer import (
 from app.core.inpaint.opencv_engine import OpenCVInpainter
 
 logger = logging.getLogger(__name__)
+
+ANIME_LAMA_MODEL_URL = (
+    "https://github.com/Sanster/models/releases/download/"
+    "AnimeMangaInpainting/anime-manga-big-lama.pt"
+)
+DEFAULT_ANIME_LAMA_CACHE_PATH = Path.home() / ".cache" / "manga-ocr" / "anime-manga-big-lama.pt"
+_ANIME_LAMA_MIN_BYTES = 150_000_000
+
+
+def _download_file_resumable(
+    url: str,
+    part_path: Path,
+    timeout: float = 45.0,
+    max_attempts: int = 4,
+) -> None:
+    """Downloads a large binary checkpoint with HTTP Range resume into `part_path`."""
+    part_path.parent.mkdir(parents=True, exist_ok=True)
+    last_err: Optional[Exception] = None
+    for attempt in range(1, max_attempts + 1):
+        existing = part_path.stat().st_size if part_path.is_file() else 0
+        headers = {"User-Agent": "Automatic-Manga-Translation/1.6"}
+        if existing > 0:
+            headers["Range"] = f"bytes={existing}-"
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", 200)
+                mode = "ab" if (existing > 0 and status == 206) else "wb"
+                with open(part_path, mode) as f:
+                    while True:
+                        chunk = resp.read(512 * 1024)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+            return
+        except Exception as exc:
+            last_err = exc
+            logger.warning(
+                f"Anime-LaMa download attempt {attempt}/{max_attempts} from {url} interrupted: {exc}"
+            )
+    raise RuntimeError(f"下载 anime-manga-big-lama.pt 失败 ({url}): {last_err}") from last_err
+
+
+def resolve_anime_lama_model_path(
+    cache_path: Optional[Union[str, Path]] = None,
+    download_urls: Optional[Sequence[str]] = None,
+    min_bytes: int = _ANIME_LAMA_MIN_BYTES,
+) -> Path:
+    """
+    Resolves the Anime/Manga fine-tuned Big-LaMa TorchScript checkpoint (`anime-manga-big-lama.pt`).
+    Honors an explicit `LAMA_MODEL` env override, otherwise reuses or atomically downloads into
+    `~/.cache/manga-ocr/anime-manga-big-lama.pt` (never falling back to generic photo `big-lama.pt`).
+    """
+    env_override = (os.environ.get("LAMA_MODEL") or "").strip()
+    if env_override:
+        p = Path(env_override)
+        if p.is_file():
+            return p
+        raise FileNotFoundError(f"指定的 LAMA_MODEL 文件不存在: {p}")
+
+    target = Path(cache_path) if cache_path is not None else DEFAULT_ANIME_LAMA_CACHE_PATH
+    if target.is_file() and target.stat().st_size >= min_bytes:
+        return target
+
+    urls: List[str] = []
+    if download_urls is not None:
+        urls.extend(str(u).strip() for u in download_urls if str(u).strip())
+    else:
+        custom_url = (os.environ.get("ANIME_LAMA_URL") or "").strip()
+        if custom_url:
+            urls.append(custom_url)
+        urls.append(ANIME_LAMA_MODEL_URL)
+
+    part_path = target.with_suffix(target.suffix + ".part")
+    errors: List[str] = []
+    for url in urls:
+        try:
+            logger.info(f"Downloading Anime-Manga Big-LaMa model to '{target}' from {url}...")
+            _download_file_resumable(url, part_path)
+            size = part_path.stat().st_size if part_path.is_file() else 0
+            if size < min_bytes:
+                raise RuntimeError(
+                    f"下载文件不完整 (size={size} < {min_bytes} bytes): {part_path}"
+                )
+            os.replace(str(part_path), str(target))
+            return target
+        except Exception as exc:
+            errors.append(str(exc))
+
+    raise RuntimeError(
+        "无法获取漫画专用抹除模型 anime-manga-big-lama.pt: " + "; ".join(errors)
+    )
+
+
+def load_anime_lama_model(cache_path: Optional[Union[str, Path]] = None):
+    """Instantiates SimpleLama backed by `anime-manga-big-lama.pt` without polluting `LAMA_MODEL`."""
+    from simple_lama_inpainting import SimpleLama
+
+    model_path = resolve_anime_lama_model_path(cache_path=cache_path)
+    prev_env = os.environ.get("LAMA_MODEL")
+    os.environ["LAMA_MODEL"] = str(model_path)
+    try:
+        return SimpleLama()
+    finally:
+        if prev_env is None:
+            os.environ.pop("LAMA_MODEL", None)
+        else:
+            os.environ["LAMA_MODEL"] = prev_env
 
 
 def blend_inpainted_image(
@@ -110,14 +221,13 @@ class LaMaInpainter(BaseInpainter):
                 self._lama = _dp_inp._GLOBAL_SIMPLE_LAMA
                 self._lama_available = True
                 return
-            from simple_lama_inpainting import SimpleLama
-            logger.info("Initializing Simple-LaMa neural inpainting model...")
-            self._lama = SimpleLama()
+            logger.info("Initializing Anime-Manga Big-LaMa neural inpainting model...")
+            self._lama = load_anime_lama_model()
             _dp_inp._GLOBAL_SIMPLE_LAMA = self._lama
             self._lama_available = True
-            logger.info("Simple-LaMa neural inpainting model loaded successfully.")
+            logger.info("Anime-Manga Big-LaMa neural inpainting model loaded successfully.")
         except Exception as e:
-            logger.warning(f"Failed to load Simple-LaMa: {e}. OpenCV fallback will be used.")
+            logger.warning(f"Failed to load Anime-Manga Big-LaMa: {e}. OpenCV fallback will be used.")
             self._lama_available = False
 
     def is_available(self) -> bool:

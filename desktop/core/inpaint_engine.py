@@ -174,16 +174,16 @@ class InpaintEngine:
             self._lama_available = True
             return
         try:
-            from simple_lama_inpainting import SimpleLama
             import torch
+            from app.core.inpaint.lama_engine import load_anime_lama_model
             has_cuda = torch.cuda.is_available()
-            print(f"[*] Loading Simple-LaMa inpainter (CUDA: {has_cuda})...")
-            _GLOBAL_SIMPLE_LAMA = SimpleLama()
+            print(f"[*] Loading Anime-Manga Big-LaMa inpainter (CUDA: {has_cuda})...")
+            _GLOBAL_SIMPLE_LAMA = load_anime_lama_model()
             self._lama = _GLOBAL_SIMPLE_LAMA
             self._lama_available = True
-            print("[+] Simple-LaMa inpainter loaded successfully.")
+            print("[+] Anime-Manga Big-LaMa inpainter loaded successfully.")
         except Exception as e:
-            print(f"[*] Info: Simple-LaMa not active: {e}. Using high-fidelity OpenCV inpainting.")
+            print(f"[*] Info: Anime-Manga Big-LaMa not active: {e}. Using high-fidelity OpenCV inpainting.")
             self._lama_available = False
 
     def inpaint(self, image: np.ndarray, blocks: List[Dict[str, Any]], 

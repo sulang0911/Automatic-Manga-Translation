@@ -1127,3 +1127,85 @@ def test_dense_narrow_white_box_relaxes_bg_iqr_without_affecting_non_dense_crops
     )
     assert nd_det is not None
     assert nd_det[3] is False
+
+
+def test_anime_lama_model_cache_download_and_env_isolation(tmp_path, monkeypatch):
+    """
+    Verifies that anime-manga-big-lama.pt is resolved from local cache without network,
+    downloads atomically on cache miss (never silently falling back to photo big-lama.pt),
+    honors explicit LAMA_MODEL override, and restores os.environ cleanly after loading.
+    """
+    import os
+    import sys
+    import types
+    import pytest
+    from app.core.inpaint import lama_engine
+
+    monkeypatch.delenv("LAMA_MODEL", raising=False)
+    monkeypatch.delenv("ANIME_LAMA_URL", raising=False)
+
+    cache_file = tmp_path / "anime-manga-big-lama.pt"
+
+    # 1. Cache miss -> downloads atomically into cache_file and verifies min_bytes
+    dl_calls = []
+
+    def fake_download(url, part_path, timeout=45.0, max_attempts=4):
+        dl_calls.append(url)
+        part_path.parent.mkdir(parents=True, exist_ok=True)
+        part_path.write_bytes(b"anime-lama-weights" * 8)
+
+    monkeypatch.setattr(lama_engine, "_download_file_resumable", fake_download)
+    resolved = lama_engine.resolve_anime_lama_model_path(
+        cache_path=cache_file,
+        download_urls=["https://example.invalid/anime-manga-big-lama.pt"],
+        min_bytes=64,
+    )
+    assert resolved == cache_file
+    assert cache_file.is_file()
+    assert not cache_file.with_suffix(".pt.part").exists()
+    assert dl_calls == ["https://example.invalid/anime-manga-big-lama.pt"]
+
+    # 2. Cache hit -> zero network calls
+    dl_calls.clear()
+    resolved_hit = lama_engine.resolve_anime_lama_model_path(
+        cache_path=cache_file,
+        download_urls=["https://example.invalid/anime-manga-big-lama.pt"],
+        min_bytes=64,
+    )
+    assert resolved_hit == cache_file
+    assert dl_calls == []
+
+    # 3. load_anime_lama_model passes resolved path via LAMA_MODEL and restores env afterwards
+    seen_env = []
+
+    class FakeSimpleLama:
+        def __init__(self):
+            seen_env.append(os.environ.get("LAMA_MODEL"))
+
+    fake_mod = types.ModuleType("simple_lama_inpainting")
+    fake_mod.SimpleLama = FakeSimpleLama
+    monkeypatch.setattr(lama_engine, "_ANIME_LAMA_MIN_BYTES", 64)
+    monkeypatch.setattr(lama_engine, "resolve_anime_lama_model_path", lambda cache_path=None: cache_file)
+    with monkeypatch.context() as m:
+        m.setitem(sys.modules, "simple_lama_inpainting", fake_mod)
+        inst = lama_engine.load_anime_lama_model(cache_path=cache_file)
+        assert isinstance(inst, FakeSimpleLama)
+    assert seen_env == [str(cache_file)]
+    assert "LAMA_MODEL" not in os.environ
+
+    # 4. Explicit missing LAMA_MODEL raises FileNotFoundError; failed download raises RuntimeError
+    monkeypatch.undo()
+    monkeypatch.setenv("LAMA_MODEL", str(tmp_path / "nonexistent.pt"))
+    with pytest.raises(FileNotFoundError):
+        lama_engine.resolve_anime_lama_model_path(cache_path=cache_file)
+
+    monkeypatch.delenv("LAMA_MODEL", raising=False)
+    empty_target = tmp_path / "missing_cache.pt"
+    monkeypatch.setattr(
+        lama_engine,
+        "_download_file_resumable",
+        lambda *a, **kw: (_ for _ in ()).throw(OSError("offline")),
+    )
+    with pytest.raises(RuntimeError, match="anime-manga-big-lama.pt"):
+        lama_engine.resolve_anime_lama_model_path(cache_path=empty_target, min_bytes=64)
+
