@@ -237,6 +237,17 @@ def ensemble_recognize_text(
         if has_substantial_english and (latin_letters_cnt2 >= 10 or latin_letters_cnt2 >= cjk_cnt1 * 2.5):
             return t2, float(conf_sec)
 
+    # Case 1e: Mixed CJK + heavy English banner (e.g. "月面重力加速度 Copyright (C) ... All Rights Reserved")
+    # where Manga-OCR mangles the Latin tail into garbled letters while secondary OCR reads both cleanly.
+    if (
+        len(words_sec) >= 3
+        and latin_letters_cnt2 >= 16
+        and conf_sec >= 0.85
+        and latin_letters_cnt2 > cjk_cnt2 * 2
+        and (latin_letters_cnt1 >= 8 or latin_letters_cnt1 > cjk_cnt1)
+    ):
+        return t2, float(conf_sec)
+
     # Case 2: Genuine CJK protection for Japanese/Chinese manga
     # Manga-OCR is vastly superior for authentic Japanese kana/kanji over EasyOCR:
     if (is_japanese or is_chinese) and cjk_cnt1 > 0:
@@ -1272,13 +1283,17 @@ class OCREngine:
                         cjk_in_pri = sum(1 for c in txt_pri if ('\u4e00' <= c <= '\u9fff') or ('\u3040' <= c <= '\u309f') or ('\u30a0' <= c <= '\u30ff'))
                         latin_in_pri = sum(1 for c in txt_pri if ('a' <= c <= 'z' or 'A' <= c <= 'Z' or '\uff21' <= c <= '\uff3a' or '\uff41' <= c <= '\uff5a'))
                         is_repetitive = len(txt_pri) >= 15 and len(set(txt_pri)) <= 3
-                        is_wide_banner = ((bx2 - bx1) / max(1, (by2 - by1)) >= 2.5 and (bx2 - bx1) >= 60)
+                        box_w_px = bx2 - bx1
+                        box_h_px = max(1, by2 - by1)
+                        box_ar = box_w_px / float(box_h_px)
+                        is_wide_banner = (box_ar >= 2.5 and box_w_px >= 60)
                         need_sec = use_dual_engine or cjk_in_pri == 0 or latin_in_pri >= 2 or is_repetitive or is_wide_banner
 
                         final_t, final_c = txt_pri, conf_pri
                         if need_sec and crop.size > 0:
                             txt_sec = box.get("sec_text", "")
                             conf_sec = float(box.get("sec_conf", 0.0))
+                            sec_checked = bool(txt_sec)
                             if not txt_sec or box.get("_sec_multi") or (by2 - by1) >= 34:
                                 try:
                                     if not self._has_mock_easyocr() and self.rec_mode != "easyocr":
@@ -1287,19 +1302,25 @@ class OCREngine:
                                         )
                                     else:
                                         fresh_sec, fresh_conf = self._read_block_easyocr(crop, angle=angle, is_english=True)
+                                    sec_checked = True
                                     if fresh_sec and len(fresh_sec) >= len(txt_sec):
                                         txt_sec, conf_sec = fresh_sec, fresh_conf
                                 except Exception:
                                     if not txt_sec:
                                         txt_sec, conf_sec = "", 0.0
 
-                            final_t, final_c = ensemble_recognize_text(
-                                txt_pri, conf_pri, txt_sec, conf_sec, target_lang=self.lang
-                            )
+                            # Ultra-flat wide decorative strip (ar>=8, h<=36, w>=200) where horizontal
+                            # secondary OCR detects zero characters -> discard CPT-flex blank-strip prior hallucination.
+                            if sec_checked and not txt_sec and box_ar >= 8.0 and box_h_px <= 36 and box_w_px >= 200:
+                                final_t, final_c = "", 0.0
+                            else:
+                                final_t, final_c = ensemble_recognize_text(
+                                    txt_pri, conf_pri, txt_sec, conf_sec, target_lang=self.lang
+                                )
 
                         final_t, final_c = self._maybe_apply_vlm_fallback(crop, final_t, final_c, "ja")
+                        box["text"] = final_t or ""
                         if final_t:
-                            box["text"] = final_t
                             box["conf"] = final_c
 
                 raw_boxes = [b for b in raw_boxes if b.get("text", "").strip()]

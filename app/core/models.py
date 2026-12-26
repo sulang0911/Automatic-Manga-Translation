@@ -17,16 +17,23 @@ _RE_OCR_RUNAWAY_DIGITS = re.compile(r"(\d)\1{11,}")
 _RE_OCR_RUNAWAY_PHRASE = re.compile(r"([^\d\s]{2,4}?)\1{4,}")
 
 
+_RE_DOUBLE_PHRASE = re.compile(
+    r"(.{6,}?)([♥♡♪♫★☆!！?？。、,.…・～〜~\s]*)\1([♥♡♪♫★☆!！?？。、,.…・～〜~\s]*)"
+)
+
+
 def dedup_exact_double_phrase(text: str) -> str:
-    """Collapses exact whole-string 2x phrase echoes (e.g. Manga-OCR / LLM doubling a full clause)."""
+    """Collapses whole-string 2x phrase echoes (tolerating trailing punctuation/heart diffs)."""
     s = (text or "").strip()
     if len(s) < 12:
         return text or ""
-    m = re.fullmatch(r"(.{6,}?)\s*\1", s)
+    m = _RE_DOUBLE_PHRASE.fullmatch(s)
     if m:
-        half = m.group(1).strip()
-        if len(set(re.sub(r"\s+", "", half))) >= 4:
-            return half
+        core = m.group(1).strip()
+        if len(core) >= 6 and len(set(re.sub(r"\s+", "", core))) >= 4:
+            t1, t2 = m.group(2).strip(), m.group(3).strip()
+            suffix = t1 if len(t1) >= len(t2) else t2
+            return f"{core}{suffix}"
     return text or ""
 
 

@@ -1239,6 +1239,42 @@ def _prune_subsumed_boxes(boxes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return kept
 
 
+def _dedup_overlapping_boxes(
+    boxes_sorted: List[Dict[str, Any]],
+    min_x_ov: float = 0.60,
+    min_y_ov: float = 0.40,
+) -> List[Dict[str, Any]]:
+    """Deduplicates heavily overlapping 2D duplicate detections within a single row or column."""
+    deduped: List[Dict[str, Any]] = []
+    for b in boxes_sorted:
+        t_curr = str(b.get("text", "")).strip()
+        is_dup = False
+        for prev_b in deduped:
+            t_prev = str(prev_b.get("text", "")).strip()
+            ov_x = max(0, min(b["xmax"], prev_b["xmax"]) - max(b["xmin"], prev_b["xmin"]))
+            ov_y = max(0, min(b["ymax"], prev_b["ymax"]) - max(b["ymin"], prev_b["ymin"]))
+            min_w_b = min(b["xmax"] - b["xmin"], prev_b["xmax"] - prev_b["xmin"])
+            min_h_b = min(b["ymax"] - b["ymin"], prev_b["ymax"] - prev_b["ymin"])
+            if (
+                min_w_b > 0 and (ov_x / float(min_w_b)) >= min_x_ov
+                and min_h_b > 0 and (ov_y / float(min_h_b)) >= min_y_ov
+            ):
+                if t_curr == t_prev or not t_curr:
+                    is_dup = True
+                    break
+                if _prefer_box_text(b, prev_b) or (
+                    abs(float(b.get("conf", 0.0) or 0.0) - float(prev_b.get("conf", 0.0) or 0.0)) <= 0.05
+                    and len(t_curr) > len(t_prev)
+                ):
+                    prev_b["text"] = t_curr
+                    prev_b["conf"] = b.get("conf")
+                is_dup = True
+                break
+        if not is_dup and t_curr:
+            deduped.append(b)
+    return deduped
+
+
 def merge_adjacent_boxes(
     raw_boxes: List[Dict[str, Any]],
     img_w: int,
@@ -1420,10 +1456,11 @@ def merge_adjacent_boxes(
             col_line_counts = []
             for col in columns:
                 col_sorted = sorted(col, key=lambda b: min(b["ymin"], b["ymax"]))
-                col_text = _join_line_texts([str(b.get("text", "")).strip() for b in col_sorted])
+                deduped_col = _dedup_overlapping_boxes(col_sorted, min_x_ov=0.50, min_y_ov=0.60)
+                col_text = _join_line_texts([str(b.get("text", "")).strip() for b in deduped_col])
                 if col_text:
                     column_texts.append(col_text)
-                    col_line_counts.append(max([1] + [int(b.get("line_count", 1) or 1) for b in col_sorted]))
+                    col_line_counts.append(max([1] + [int(b.get("line_count", 1) or 1) for b in deduped_col]))
 
             final_text = "\n".join(column_texts)
             line_count = max(len(column_texts), sum(col_line_counts)) if column_texts else max(
@@ -1461,35 +1498,7 @@ def merge_adjacent_boxes(
             row_line_counts = []
             for row in rows:
                 row_sorted = sorted(row, key=lambda b: min(b["xmin"], b["xmax"]))
-                # Deduplicate identical or heavily overlapping 2D boxes within the same row
-                deduped_row = []
-                for b in row_sorted:
-                    t_curr = str(b.get("text", "")).strip()
-                    is_dup = False
-                    for prev_b in deduped_row:
-                        t_prev = str(prev_b.get("text", "")).strip()
-                        ov_x = max(0, min(b["xmax"], prev_b["xmax"]) - max(b["xmin"], prev_b["xmin"]))
-                        ov_y = max(0, min(b["ymax"], prev_b["ymax"]) - max(b["ymin"], prev_b["ymin"]))
-                        min_w_b = min(b["xmax"] - b["xmin"], prev_b["xmax"] - prev_b["xmin"])
-                        min_h_b = min(b["ymax"] - b["ymin"], prev_b["ymax"] - prev_b["ymin"])
-                        if (
-                            min_w_b > 0 and (ov_x / float(min_w_b)) >= 0.60
-                            and min_h_b > 0 and (ov_y / float(min_h_b)) >= 0.40
-                        ):
-                            if t_curr == t_prev or not t_curr:
-                                is_dup = True
-                                break
-                            elif _prefer_box_text(b, prev_b):
-                                prev_b["text"] = t_curr
-                                prev_b["conf"] = b.get("conf")
-                                is_dup = True
-                                break
-                            else:
-                                is_dup = True
-                                break
-                    if not is_dup and t_curr:
-                        deduped_row.append(b)
-
+                deduped_row = _dedup_overlapping_boxes(row_sorted, min_x_ov=0.60, min_y_ov=0.40)
                 row_text = _join_line_texts([str(b.get("text", "")).strip() for b in deduped_row])
                 if row_text:
                     row_texts.append(row_text)

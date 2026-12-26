@@ -384,3 +384,88 @@ class TestMangaOCRCptFlexIntegration:
         assert {b["original_text"] for b in blocks} == {"セリフ1", "セリフ2"}
         assert batch_calls == [2]  # One single batched CPT-flex forward pass for both bubbles!
 
+    def test_vertical_duplicate_merge_and_symbol_double_phrase_dedup(self):
+        from app.core.models import dedup_exact_double_phrase
+        from app.core.ocr.base import merge_adjacent_boxes
+
+        # Trailing heart/punctuation asymmetry still collapses cleanly and keeps the richer suffix
+        assert (
+            dedup_exact_double_phrase("おかず欲しいからちんぽ貸して♥おかず欲しいからちんぽ貸して")
+            == "おかず欲しいからちんぽ貸して♥"
+        )
+        assert (
+            dedup_exact_double_phrase("おかず欲しいからちんぽ貸して おかず欲しいからちんぽ貸して♥")
+            == "おかず欲しいからちんぽ貸して♥"
+        )
+        assert dedup_exact_double_phrase("そんなに！？そんなに！？\nにひひ") == "そんなに！？そんなに！？\nにひひ"
+
+        # Two near-identical overlapping vertical bubble detections merge without doubling text
+        merged = merge_adjacent_boxes(
+            [
+                {"xmin": 58, "ymin": 555, "xmax": 162, "ymax": 710, "text": "おかず欲しいからちんぽ貸して♥", "conf": 1.0, "line_count": 3},
+                {"xmin": 60, "ymin": 557, "xmax": 156, "ymax": 712, "text": "おかず欲しいからちんぽ貸して", "conf": 1.0, "line_count": 3},
+            ],
+            img_w=1150,
+            img_h=1680,
+        )
+        assert len(merged) == 1
+        assert merged[0]["text"] == "おかず欲しいからちんぽ貸して♥"
+
+    def test_ultra_flat_banner_hallucination_guard_and_mixed_english_banner(self):
+        from desktop.core.ocr_engine import ensemble_recognize_text
+
+        # Mixed CJK + heavy English copyright banner: prefer clean high-conf secondary over garbled Latin tail
+        res_t, res_c = ensemble_recognize_text(
+            "月面重力加速度をrrindictiraryerororojera2032.8000mcAIalialincAlaliateare",
+            0.95,
+            "月面重力速度Copyright (C) Lunar gravity acceleration 2025.12. SAKUYA TsUITACHI All Rights Reserved",
+            0.99,
+            target_lang="japan",
+        )
+        assert "Copyright (C)" in res_t and res_c == 0.99
+
+        # Normal Japanese banner with a single loanword stays with CPT-flex primary
+        res_jp, _ = ensemble_recognize_text(
+            "なんやかんやあって、エッチしちゃったVTuber達",
+            0.95,
+            "なんやかんやあって、エッチしちゃったVTuber達",
+            0.92,
+            target_lang="japan",
+        )
+        assert res_jp == "なんやかんやあって、エッチしちゃったVTuber達"
+
+        # Ultra-flat wide decorative strip (ar>=8, h<=36, w>=200) with empty secondary OCR is discarded,
+        # whereas a real wide Japanese strip confirmed by secondary OCR is preserved.
+        eng = OCREngine(
+            engine_type="ctd", use_gpu=False, lang="japan", is_manual=True,
+            enable_ensemble_detection=False, enable_ensemble_recognition=False,
+        )
+        mock_ctd = MagicMock()
+        mock_ctd.detect.return_value = ([
+            # Decorative non-text strip -> CPT-flex hallucinates, secondary OCR sees nothing
+            {"xmin": 100, "ymin": 100, "xmax": 520, "ymax": 118, "text": "", "conf": 0.95, "angle": 0.0, "line_count": 1,
+             "polygon": [[100, 100], [520, 100], [520, 118], [100, 118]], "lines": []},
+            # Genuine wide Japanese colophon warning -> secondary OCR confirms text
+            {"xmin": 100, "ymin": 300, "xmax": 390, "ymax": 322, "text": "", "conf": 0.95, "angle": 0.0, "line_count": 1,
+             "polygon": [[100, 300], [390, 300], [390, 322], [100, 322]], "lines": []},
+        ], None)
+        eng._ctd_detector = mock_ctd
+        mock_mocr = MagicMock()
+        mock_mocr.supports_batch_crops = True
+        mock_mocr.recognize_crops.return_value = [
+            "タクシー運転手さん一番うまい店に連れてって!",
+            "※18歳未満の方への販売を禁じます。",
+        ]
+        eng._manga_ocr = mock_mocr
+
+        def fake_recognize_region(_img, norm_lang="en", box=None, angle=0.0):
+            if box["ymin"] < 200:
+                return "", 0.0
+            return "18歳未満の方への販売を禁じます", 0.95
+
+        eng._recognize_region = fake_recognize_region
+        page = np.full((600, 700, 3), 255, dtype=np.uint8)
+        blocks = eng.detect_and_recognize(page)
+        assert [b["original_text"] for b in blocks] == ["※18歳未満の方への販売を禁じます。"]
+
+
