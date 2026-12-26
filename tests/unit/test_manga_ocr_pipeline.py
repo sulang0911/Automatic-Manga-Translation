@@ -468,4 +468,277 @@ class TestMangaOCRCptFlexIntegration:
         blocks = eng.detect_and_recognize(page)
         assert [b["original_text"] for b in blocks] == ["※18歳未満の方への販売を禁じます。"]
 
+    def test_clean_ocr_furigana_echoes_and_preservations(self):
+        from app.core.models import clean_ocr_furigana_echoes, collapse_ocr_repetitions
+
+        # Unambiguous ruby+kanji echoes stripped cleanly
+        assert clean_ocr_furigana_echoes("おく膣奥好きっ") == "膣奥好きっ"
+        assert clean_ocr_furigana_echoes("もっとおく膣奥") == "もっと膣奥"
+        assert clean_ocr_furigana_echoes("なか膣内でピクピクしてる♥") == "膣内でピクピクしてる♥"
+        assert clean_ocr_furigana_echoes("ちつおく膣奥") == "膣奥"
+        assert clean_ocr_furigana_echoes("ちつない膣内") == "膣内"
+        assert clean_ocr_furigana_echoes("ちつ膣") == "膣"
+        assert clean_ocr_furigana_echoes("おく奥") == "奥"
+        assert clean_ocr_furigana_echoes("！おく奥") == "！奥"
+        assert clean_ocr_furigana_echoes("せいえき精液") == "精液"
+        assert clean_ocr_furigana_echoes("しきゅう子宮") == "子宮"
+        assert clean_ocr_furigana_echoes("にょうどう尿道") == "尿道"
+
+        # Valid Japanese words and grammar strictly preserved
+        for valid in (
+            "入れておく奥",
+            "とおく奥",
+            "おなか",
+            "もっと奥",
+            "おっぱいの奥",
+            "ちょっと待って",
+            "賞金1000000円！",
+        ):
+            assert clean_ocr_furigana_echoes(valid) == valid
+            assert collapse_ocr_repetitions(valid) == valid
+            assert MangaOCRRecognizer._clean_text(valid) == valid
+
+        assert MangaOCRRecognizer._clean_text("  おく膣奥好きっ  ") == "膣奥好きっ"
+        assert collapse_ocr_repetitions("なか膣内でピクピクしてる♥") == "膣内でピクピクしてる♥"
+
+    def test_null_prior_line_stripping_and_mixed_box_preservation(self):
+        eng = OCREngine(
+            engine_type="ctd", use_gpu=False, lang="japan", is_manual=True,
+            enable_ensemble_detection=False, enable_ensemble_recognition=False,
+        )
+        mock_ctd = MagicMock()
+        mock_ctd.detect.return_value = ([
+            # Pure null-prior hallucination on square screentone crop (even with ensemble=False)
+            {"xmin": 20, "ymin": 20, "xmax": 140, "ymax": 140, "text": "", "conf": 0.95, "angle": 0.0, "line_count": 1,
+             "polygon": [[20, 20], [140, 20], [140, 140], [20, 140]], "lines": []},
+            # Secondary null prior
+            {"xmin": 160, "ymin": 20, "xmax": 280, "ymax": 140, "text": "", "conf": 0.95, "angle": 0.0, "line_count": 1,
+             "polygon": [[160, 20], [280, 20], [280, 140], [160, 140]], "lines": []},
+            # Mixed box: null prior line + valid English/SFX text
+            {"xmin": 20, "ymin": 180, "xmax": 260, "ymax": 260, "text": "", "conf": 0.95, "angle": 0.0, "line_count": 2,
+             "polygon": [[20, 180], [260, 180], [260, 260], [20, 260]], "lines": []},
+        ], None)
+        eng._ctd_detector = mock_ctd
+
+        mock_mocr = MagicMock()
+        mock_mocr.supports_batch_crops = True
+        mock_mocr.recognize_crops.return_value = [
+            "タクシー運転手さん一番うまい店に連れてって!",
+            "私のフォントを使うことを許可します",
+            "タクシー運転手さん一番うまい店に連れてって!\nGRAVITYASSISTOT6*",
+        ]
+        eng._manga_ocr = mock_mocr
+
+        mock_ppocr = MagicMock()
+        def fake_rec_box(_img, box=None):
+            if box["ymin"] >= 180:
+                return "GRAVITYASSISTOT6*", 0.92
+            if box["xmin"] >= 160:
+                return "7", 0.80
+            return "", 0.0
+        mock_ppocr.recognize_box.side_effect = fake_rec_box
+        eng._transformer_recognizers["ppocr_v6"] = mock_ppocr
+
+        page = np.full((300, 320, 3), 160, dtype=np.uint8)
+        blocks = eng.detect_and_recognize(page)
+        assert [b["original_text"] for b in blocks] == ["GRAVITYASSISTOT6*"]
+
+    def test_cjk_transformer_gated_hallucination_guard_vs_easyocr(self):
+        # 1) When CJK-capable ppocr_v6 returns <=2 stray chars on >=10-char screentone hallucination -> discard
+        eng_v6 = OCREngine(
+            engine_type="ctd", use_gpu=False, lang="japan", is_manual=True,
+            enable_ensemble_detection=False, enable_ensemble_recognition=False,
+        )
+        mock_ctd = MagicMock()
+        mock_ctd.detect.return_value = ([
+            {"xmin": 20, "ymin": 20, "xmax": 140, "ymax": 140, "text": "", "conf": 0.95, "angle": 0.0, "line_count": 1,
+             "polygon": [[20, 20], [140, 20], [140, 140], [20, 140]], "lines": []},
+        ], None)
+        eng_v6._ctd_detector = mock_ctd
+        mock_mocr = MagicMock()
+        mock_mocr.supports_batch_crops = True
+        mock_mocr.recognize_crops.return_value = ["くるくるくるくるくるくる"]
+        eng_v6._manga_ocr = mock_mocr
+
+        mock_ppocr = MagicMock()
+        mock_ppocr.recognize_box.return_value = ("7", 0.82)
+        eng_v6._transformer_recognizers["ppocr_v6"] = mock_ppocr
+
+        screentone = np.full((200, 200, 3), 140, dtype=np.uint8)
+        assert eng_v6.detect_and_recognize(screentone) == []
+
+        # 2) When EasyOCR(['en']) / mock EasyOCR / non-CJK svtrv2 returns "" on a real >=10-char Japanese bubble -> preserve!
+        eng_easy = OCREngine(
+            engine_type="ctd", use_gpu=False, lang="japan", is_manual=True,
+            enable_ensemble_detection=False, enable_ensemble_recognition=True,
+        )
+        mock_ctd2 = MagicMock()
+        mock_ctd2.detect.return_value = ([
+            {"xmin": 20, "ymin": 20, "xmax": 140, "ymax": 140, "text": "", "conf": 0.95, "angle": 0.0, "line_count": 1,
+             "polygon": [[20, 20], [140, 20], [140, 140], [20, 140]], "lines": []},
+        ], None)
+        eng_easy._ctd_detector = mock_ctd2
+        mock_mocr2 = MagicMock()
+        mock_mocr2.supports_batch_crops = True
+        mock_mocr2.recognize_crops.return_value = ["これは正常な日本語のセリフです"]
+        eng_easy._manga_ocr = mock_mocr2
+
+        mock_easy = MagicMock()
+        mock_easy.readtext.return_value = []
+        eng_easy._easyocr_reader = mock_easy
+
+        blocks_easy = eng_easy.detect_and_recognize(screentone)
+        assert [b["original_text"] for b in blocks_easy] == ["これは正常な日本語のセリフです"]
+
+        # 3) When svtrv2 (non-CJK transformer) returns "" -> also preserve!
+        eng_svtr = OCREngine(
+            engine_type="ctd", use_gpu=False, lang="japan", is_manual=True,
+            enable_ensemble_detection=False, enable_ensemble_recognition=True,
+            en_recognizer="svtrv2",
+        )
+        mock_ctd3 = MagicMock()
+        mock_ctd3.detect.return_value = ([
+            {"xmin": 20, "ymin": 20, "xmax": 140, "ymax": 140, "text": "", "conf": 0.95, "angle": 0.0, "line_count": 1,
+             "polygon": [[20, 20], [140, 20], [140, 140], [20, 140]], "lines": []},
+        ], None)
+        eng_svtr._ctd_detector = mock_ctd3
+        eng_svtr._manga_ocr = mock_mocr2
+        mock_svtr = MagicMock()
+        mock_svtr.recognize_box.return_value = ("", 0.0)
+        eng_svtr._transformer_recognizers["svtrv2"] = mock_svtr
+
+        blocks_svtr = eng_svtr.detect_and_recognize(screentone)
+        assert [b["original_text"] for b in blocks_svtr] == ["これは正常な日本語のセリフです"]
+
+    def test_slanted_multiline_extraction_and_high_conf_cjk_override(self):
+        from desktop.core.ocr_engine import ensemble_recognize_text
+
+        # High-confidence multi-char CJK override when CPT-flex collapses to 1-char fragment
+        for tgt_lang in ("japan", "auto"):
+            res_t, res_c = ensemble_recognize_text(
+                "艦",
+                0.95,
+                "〜声は出さないけど身体は正直だね、ずぶ濡れだよ無口な彼女の性感帯",
+                0.99,
+                target_lang=tgt_lang,
+            )
+            assert res_t == "〜声は出さないけど身体は正直だね、ずぶ濡れだよ無口な彼女の性感帯"
+            assert res_c == 0.99
+
+        slanted_box = {
+            "xmin": 40, "ymin": 40, "xmax": 300, "ymax": 220,
+            "text": "", "conf": 0.95, "angle": -33.0, "line_count": 2,
+            "polygon": [[40, 120], [260, 40], [300, 140], [80, 220]],
+            "lines": [
+                [[45, 115], [250, 45], [262, 75], [57, 145]],
+                [[70, 165], [275, 95], [287, 125], [82, 195]],
+            ],
+        }
+        page = np.full((300, 340, 3), 255, dtype=np.uint8)
+
+        # 1) supports_batch_crops=True flattens extracted upright strips into single recognize_crops batch
+        eng_batch = OCREngine(
+            engine_type="ctd", use_gpu=False, lang="japan", is_manual=True,
+            enable_ensemble_detection=False, enable_ensemble_recognition=False,
+        )
+        mock_ctd = MagicMock()
+        mock_ctd.detect.return_value = ([dict(slanted_box)], None)
+        eng_batch._ctd_detector = mock_ctd
+        mock_mocr_batch = MagicMock()
+        mock_mocr_batch.supports_batch_crops = True
+        mock_mocr_batch.recognize_crops.return_value = ["あなたの夫、寝取ってます。", "深夜のエステでぬるぬる挿入"]
+        eng_batch._manga_ocr = mock_mocr_batch
+
+        blocks_batch = eng_batch.detect_and_recognize(page)
+        assert len(blocks_batch) == 1
+        assert blocks_batch[0]["original_text"] == "あなたの夫、寝取ってます。 深夜のエステでぬるぬる挿入"
+        assert mock_mocr_batch.recognize_crops.call_count == 1
+        passed_crops = mock_mocr_batch.recognize_crops.call_args[0][0]
+        assert len(passed_crops) == 2
+        assert all(ang == 0.0 for _, ang in passed_crops)
+
+        # 2) supports_batch_crops=False fallback calls recognize_crop(strip, angle=0.0) per strip
+        eng_seq = OCREngine(
+            engine_type="ctd", use_gpu=False, lang="japan", is_manual=True,
+            enable_ensemble_detection=False, enable_ensemble_recognition=False,
+        )
+        eng_seq._ctd_detector = mock_ctd
+        mock_mocr_seq = MagicMock(spec=["recognize_crop"])
+        mock_mocr_seq.recognize_crop.side_effect = ["一行目です。", "二行目です。"]
+        eng_seq._manga_ocr = mock_mocr_seq
+
+        blocks_seq = eng_seq.detect_and_recognize(page)
+        assert len(blocks_seq) == 1
+        assert blocks_seq[0]["original_text"] == "一行目です。 二行目です。"
+        assert mock_mocr_seq.recognize_crop.call_count == 2
+        assert all(call.kwargs.get("angle") == 0.0 for call in mock_mocr_seq.recognize_crop.call_args_list)
+
+    def test_suspicious_long_does_not_overwrite_manual_ja_and_short_secondary_kept(self):
+        # 1) Small-ish (>=10-char) manual Japanese bubble must NOT be overwritten by secondary OCR when use_dual_engine=False
+        eng_ja = OCREngine(
+            engine_type="ctd", use_gpu=False, lang="japan", is_manual=True,
+            enable_ensemble_detection=False, enable_ensemble_recognition=False,
+        )
+        mock_ctd1 = MagicMock()
+        mock_ctd1.detect.return_value = ([
+            {"xmin": 30, "ymin": 40, "xmax": 180, "ymax": 120, "text": "", "conf": 0.98, "angle": 0.0,
+             "line_count": 3, "polygon": [[30, 40], [180, 40], [180, 120], [30, 120]], "lines": []},
+        ], None)
+        eng_ja._ctd_detector = mock_ctd1
+        mock_mocr1 = MagicMock()
+        mock_mocr1.recognize_crop.return_value = "待って、行かないで！"
+        eng_ja._manga_ocr = mock_mocr1
+        mock_ppocr1 = MagicMock()
+        mock_ppocr1.recognize_box.return_value = ("Wait, don't go! It is dangerous.", 0.95)
+        eng_ja._transformer_recognizers["ppocr_v6"] = mock_ppocr1
+
+        white_page = np.full((300, 300, 3), 255, dtype=np.uint8)
+        blocks1 = eng_ja.detect_and_recognize(white_page)
+        assert [b["original_text"] for b in blocks1] == ["待って、行かないで！"]
+
+        # 2) When CPT-flex returns "" (no null prior) and secondary returns short 1-2 char token ("OK") -> preserve "OK"
+        eng_short = OCREngine(
+            engine_type="ctd", use_gpu=False, lang="japan", is_manual=True,
+            enable_ensemble_detection=False, enable_ensemble_recognition=False,
+        )
+        mock_ctd2 = MagicMock()
+        mock_ctd2.detect.return_value = ([
+            {"xmin": 30, "ymin": 40, "xmax": 110, "ymax": 100, "text": "", "conf": 0.95, "angle": 0.0,
+             "line_count": 1, "polygon": [[30, 40], [110, 40], [110, 100], [30, 100]], "lines": []},
+        ], None)
+        eng_short._ctd_detector = mock_ctd2
+        mock_mocr2 = MagicMock()
+        mock_mocr2.supports_batch_crops = True
+        mock_mocr2.recognize_crops.return_value = [""]
+        eng_short._manga_ocr = mock_mocr2
+        mock_ppocr2 = MagicMock()
+        mock_ppocr2.recognize_box.return_value = ("OK", 0.90)
+        eng_short._transformer_recognizers["ppocr_v6"] = mock_ppocr2
+
+        blocks2 = eng_short.detect_and_recognize(white_page)
+        assert [b["original_text"] for b in blocks2] == ["OK"]
+
+        # 3) Mixed null-prior + stray 1-char kana fragment ("ぐ") clears fragment so secondary "ABC" (>=3 chars, >=0.50) wins
+        eng_frag = OCREngine(
+            engine_type="ctd", use_gpu=False, lang="japan", is_manual=True,
+            enable_ensemble_detection=False, enable_ensemble_recognition=False,
+        )
+        mock_ctd3 = MagicMock()
+        mock_ctd3.detect.return_value = ([
+            {"xmin": 30, "ymin": 40, "xmax": 180, "ymax": 120, "text": "", "conf": 0.95, "angle": 0.0,
+             "line_count": 2, "polygon": [[30, 40], [180, 40], [180, 120], [30, 120]], "lines": []},
+        ], None)
+        eng_frag._ctd_detector = mock_ctd3
+        mock_mocr3 = MagicMock()
+        mock_mocr3.supports_batch_crops = True
+        mock_mocr3.recognize_crops.return_value = ["タクシー運転手さん一番うまい店に連れてって!\nぐ"]
+        eng_frag._manga_ocr = mock_mocr3
+        mock_ppocr3 = MagicMock()
+        mock_ppocr3.recognize_box.return_value = ("ABC", 0.60)
+        eng_frag._transformer_recognizers["ppocr_v6"] = mock_ppocr3
+
+        blocks3 = eng_frag.detect_and_recognize(white_page)
+        assert [b["original_text"] for b in blocks3] == ["ABC"]
+
+
 

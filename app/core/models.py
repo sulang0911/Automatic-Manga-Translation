@@ -21,6 +21,26 @@ _RE_DOUBLE_PHRASE = re.compile(
     r"(.{6,}?)([♥♡♪♫★☆!！?？。、,.…・～〜~\s]*)\1([♥♡♪♫★☆!！?？。、,.…・～〜~\s]*)"
 )
 
+_RE_FURIGANA_ECHO_RULES = (
+    re.compile(r"ちつ(?:おく|ない)?(?=膣[奥内]?)"),
+    re.compile(r"おく(?=膣奥)"),
+    re.compile(r"(?<![ぁ-ん])おく(?=奥)"),
+    re.compile(r"なか(?=膣内)"),
+    re.compile(r"(?<![ぁ-ん])せいえき(?=精液)"),
+    re.compile(r"(?<![ぁ-ん])しきゅう(?=子宮)"),
+    re.compile(r"(?<![ぁ-ん])にょうどう(?=尿道)"),
+)
+
+
+def clean_ocr_furigana_echoes(text: str) -> str:
+    """Strips strictly unambiguous ruby furigana echoes prepended before matching kanji."""
+    if not text:
+        return ""
+    s = text
+    for pattern in _RE_FURIGANA_ECHO_RULES:
+        s = pattern.sub("", s)
+    return s
+
 
 def dedup_exact_double_phrase(text: str) -> str:
     """Collapses whole-string 2x phrase echoes (tolerating trailing punctuation/heart diffs)."""
@@ -51,6 +71,7 @@ def collapse_ocr_repetitions(text: str) -> str:
     s = _RE_OCR_RUNAWAY_DIGITS.sub(r"\1\1\1", s)
     s = _RE_OCR_RUNAWAY_PHRASE.sub(r"\1\1", s)
     s = dedup_exact_double_phrase(s)
+    s = clean_ocr_furigana_echoes(s)
     return s
 
 

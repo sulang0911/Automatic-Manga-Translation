@@ -1050,3 +1050,80 @@ def test_flat_white_coherent_bubble_solid_fills_without_lama_and_cleans_overhang
     # Curved black bubble outline on left (42, 130) and right (158, 130) must stay intact
     assert int(erased[130, 42, 0]) < 40
     assert int(erased[130, 158, 0]) < 40
+
+
+def test_dense_narrow_white_box_relaxes_bg_iqr_without_affecting_non_dense_crops():
+    """
+    Regression test for Defect 4A (e.g. narrow dense-white box 21x91 inside a #FFFFFF bubble):
+    1. When dense_white_bubble=True and bg_iqr is in (6.0, 10.0], extract_coherent_bubble_text_mask
+       must return is_flat_solid=True and (255, 255, 255), and InpaintEngine must solid-fill
+       without invoking LaMa.
+    2. When dense_white_bubble=False (eff_dom >= 0.58) and bg_iqr > 6.0, is_flat_solid must stay False.
+    """
+    from desktop.core.inpaint_engine import InpaintEngine
+    from app.core.inpaint.color_analyzer import extract_coherent_bubble_text_mask
+
+    # 1. Narrow 21x91 dense-white box inside a solid #FFFFFF bubble (8px ring all 255)
+    canvas = np.full((150, 100, 3), 255, dtype=np.uint8)
+    x1, y1, x2, y2 = 40, 30, 61, 121  # 21x91 crop (1911 px)
+    crop = canvas[y1:y2, x1:x2]
+    # Dense black glyphs (~49.9% of 21x91 box, <55% in center) + subtle off-white fringe (247)
+    # -> eff_dom ~ 0.50 (in [0.40, 0.58)) so dense_white_bubble=True, and bg_iqr = 8.0 (in (6.0, 10.0])
+    crop[4:87, 2:19] = (247, 247, 247)
+    for gy in range(6, 86, 13):
+        crop[gy:gy + 7, 2:19] = (10, 10, 10)
+    crop[6:85, 3:5] = (10, 10, 10)
+    crop[6:85, 16:18] = (10, 10, 10)
+
+    # Confirm our synthetic crop actually exercises the 6.0 < bg_iqr <= 10.0 band
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    bg_vals = gray[np.abs(gray.astype(np.float32) - 255.0) < 35.0]
+    q75, q25 = np.percentile(bg_vals, [75, 25])
+    assert 6.0 < float(q75 - q25) <= 10.0
+
+    det = extract_coherent_bubble_text_mask(
+        canvas, crop, x1, y1, x2, y2, (255, 255, 255), return_details=True
+    )
+    assert det is not None
+    tm_clean, bgr_tuple, _, is_flat_solid = det
+    assert bgr_tuple == (255, 255, 255)
+    assert is_flat_solid is True
+    assert np.count_nonzero(tm_clean) > 100
+
+    # Verify InpaintEngine direct-fills clean white without calling LaMa
+    block = {
+        "id": "b_dense_narrow_white",
+        "type": "bubble",
+        "polygon": [[x1, y1], [x2, y1], [x2, y2], [x1, y2]],
+        "xmin": x1 / 100.0 * 100.0,
+        "ymin": y1 / 150.0 * 100.0,
+        "xmax": x2 / 100.0 * 100.0,
+        "ymax": y2 / 150.0 * 100.0,
+        "bg_color": "#FFFFFF",
+        "translated_text": "换个心情",
+    }
+    eng = InpaintEngine(mode="auto")
+    called = []
+    eng._lama = lambda *a, **kw: called.append(True)
+    eng._lama_available = True
+    erased = eng.inpaint(canvas, [block])
+    assert called == [], "Dense narrow flat-white bubble must solid-fill without calling LaMa"
+    assert np.count_nonzero(cv2.cvtColor(erased[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY) < 245) == 0
+
+    # 2. Non-dense-white crop (eff_dom >= 0.58 => dense_white_bubble=False) with bg_iqr > 6.0
+    non_dense = np.full((150, 100, 3), 255, dtype=np.uint8)
+    nd_crop = non_dense[y1:y2, x1:x2]
+    # ~11% dark text, ~89% background (~70% of bg at 248, ~30% of bg at 255) => eff_dom ~ 0.89 >= 0.58, bg_iqr = 7.0
+    nd_crop[4:87, 2:19] = (248, 248, 248)
+    nd_crop[20:32, 6:15] = (10, 10, 10)
+    nd_crop[55:67, 6:15] = (10, 10, 10)
+    nd_gray = cv2.cvtColor(nd_crop, cv2.COLOR_BGR2GRAY)
+    nd_bg = nd_gray[np.abs(nd_gray.astype(np.float32) - 255.0) < 35.0]
+    nd_q75, nd_q25 = np.percentile(nd_bg, [75, 25])
+    assert 6.0 < float(nd_q75 - nd_q25) <= 10.0
+
+    nd_det = extract_coherent_bubble_text_mask(
+        non_dense, nd_crop, x1, y1, x2, y2, (255, 255, 255), return_details=True
+    )
+    assert nd_det is not None
+    assert nd_det[3] is False

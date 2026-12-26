@@ -350,10 +350,10 @@ class MangaOCRRecognizer:
         """
         if not text:
             return ""
-        from app.core.models import collapse_ocr_repetitions
+        from app.core.models import collapse_ocr_repetitions, clean_ocr_furigana_echoes
         # Remove unwanted leading/trailing whitespace
         s = text.strip()
         # Clean double spaces often injected in OCR tokenization
         while "  " in s:
             s = s.replace("  ", " ")
-        return collapse_ocr_repetitions(s)
+        return clean_ocr_furigana_echoes(collapse_ocr_repetitions(s))

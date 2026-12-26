@@ -768,7 +768,7 @@ def extract_coherent_bubble_text_mask(
     is_flat_solid = (
         bg_std < 8.5
         and ch_std < 9.5
-        and bg_iqr <= 6.0
+        and bg_iqr <= (10.0 if dense_white_bubble else 6.0)
         and exact_dom >= (0.35 if dense_white_bubble else 0.45)
     )
 

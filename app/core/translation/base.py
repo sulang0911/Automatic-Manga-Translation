@@ -159,15 +159,35 @@ def build_sakura_messages(
 
 
 def parse_sakura_line_response(raw_text: str) -> List[str]:
-    """Extracts translated lines from SakuraLLM response after stripping any reasoning tags."""
+    """Extracts translated lines from SakuraLLM response after stripping reasoning tags and chat tokens."""
     import re
     cleaned = re.sub(
         r'<(?:think|thought|reasoning)>[\s\S]*?</(?:think|thought|reasoning)>',
         '',
         raw_text or "",
         flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r'<\|im_end\|>|<\|im_start\|>|</s>|<\|endoftext\|>',
+        '',
+        cleaned,
+        flags=re.IGNORECASE,
     ).strip()
     return [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+
+
+def _append_sakura_history(
+    base_history: List[Tuple[str, str]],
+    translated_blocks: List[TranslationBlock],
+    limit: int = 8,
+) -> List[Tuple[str, str]]:
+    hist = list(base_history)
+    for blk in translated_blocks:
+        orig = (blk.original_text or "").strip()
+        tr = (blk.translated_text or "").strip()
+        if orig and tr and tr != orig:
+            hist.append((orig, tr))
+    return hist[-limit:]
 
 
 def translate_blocks_with_sakura(
@@ -186,7 +206,16 @@ def translate_blocks_with_sakura(
     if not blocks:
         return []
 
-    messages = build_sakura_messages(blocks, context)
+    working_ctx = TranslationContext(
+        glossary=dict(context.glossary) if (context and context.glossary) else {},
+        character_notes=dict(context.character_notes) if (context and context.character_notes) else {},
+        previous_summary=context.previous_summary if context else "",
+        reading_direction=context.reading_direction if context else "rtl",
+        page_boundaries=list(context.page_boundaries) if (context and context.page_boundaries) else None,
+        recent_history=list(context.recent_history) if (context and context.recent_history) else [],
+    )
+
+    messages = build_sakura_messages(blocks, working_ctx)
     max_tok = (extra_params or {}).get("max_tokens")
     if max_tok is None:
         max_tok = estimate_compact_max_tokens(blocks, model)
@@ -207,27 +236,40 @@ def translate_blocks_with_sakura(
         return blocks
 
     # Split safely along page boundaries (if multi-page) or midpoint to guarantee 1:1 line alignment
-    boundaries = context.page_boundaries if (context and context.page_boundaries) else None
+    boundaries = working_ctx.page_boundaries
     if boundaries and len(boundaries) > 1 and sum(boundaries) == len(blocks):
         offset = 0
-        single_ctx = TranslationContext(
-            glossary=context.glossary,
-            character_notes=context.character_notes,
-            previous_summary=context.previous_summary,
-            reading_direction=context.reading_direction,
+        page_ctx = TranslationContext(
+            glossary=working_ctx.glossary,
+            character_notes=working_ctx.character_notes,
+            previous_summary=working_ctx.previous_summary,
+            reading_direction=working_ctx.reading_direction,
             page_boundaries=None,
+            recent_history=list(working_ctx.recent_history),
         )
         for cnt in boundaries:
             if cnt > 0:
+                sub = blocks[offset:offset + cnt]
                 translate_blocks_with_sakura(
-                    blocks[offset:offset + cnt], endpoint, model, single_ctx, request_fn, extra_params
+                    sub, endpoint, model, page_ctx, request_fn, extra_params
                 )
+                page_ctx.recent_history = _append_sakura_history(page_ctx.recent_history, sub)
             offset += cnt
         return blocks
 
     mid = len(blocks) // 2
-    translate_blocks_with_sakura(blocks[:mid], endpoint, model, context, request_fn, extra_params)
-    translate_blocks_with_sakura(blocks[mid:], endpoint, model, context, request_fn, extra_params)
+    mid_ctx = TranslationContext(
+        glossary=working_ctx.glossary,
+        character_notes=working_ctx.character_notes,
+        previous_summary=working_ctx.previous_summary,
+        reading_direction=working_ctx.reading_direction,
+        page_boundaries=None,
+        recent_history=list(working_ctx.recent_history),
+    )
+    left_blocks = blocks[:mid]
+    translate_blocks_with_sakura(left_blocks, endpoint, model, mid_ctx, request_fn, extra_params)
+    mid_ctx.recent_history = _append_sakura_history(mid_ctx.recent_history, left_blocks)
+    translate_blocks_with_sakura(blocks[mid:], endpoint, model, mid_ctx, request_fn, extra_params)
     return blocks
 
 

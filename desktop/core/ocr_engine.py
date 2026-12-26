@@ -63,6 +63,12 @@ except Exception:
 
 
 
+_CPT_FLEX_NULL_PRIORS = (
+    "タクシー運転手さん一番うまい店に連れてって",
+    "私のフォントを使うことを",
+)
+
+
 def compute_box_iou(b1: Dict[str, Any], b2: Dict[str, Any]) -> Tuple[float, float]:
     """
     Computes Intersection over Union (IoU) and Coverage ratio between two bounding boxes.
@@ -188,6 +194,10 @@ def ensemble_recognize_text(
     words_sec = re.findall(r'[a-zA-Z]{2,}', t2)
     has_substantial_english = (len(words_sec) >= 2 or (len(words_sec) >= 1 and latin_letters_cnt2 >= 4))
     is_pri_repetitive = len(t1) >= 15 and len(set(t1)) <= 3
+
+    # High-confidence multi-character CJK override when primary collapsed to a fragment
+    if cjk_cnt2 >= max(6, cjk_cnt1 * 3) and conf_sec >= 0.90:
+        return t2, float(conf_sec)
 
     # New robust logic for auto mode using character ratios
     if is_auto:
@@ -560,6 +570,7 @@ class OCREngine:
         self._transformer_recognizers: Dict[str, Any] = {}
         self._manga_ocr = None
         self._ctd_detector = None
+        self._last_sec_used_cjk_transformer = False
 
     @staticmethod
     def normalize_lang(lang: Optional[str]) -> str:
@@ -842,6 +853,7 @@ class OCREngine:
         from app.core.ocr.transformers_rec_wrapper import TRANSFORMER_OCR_MODELS
         choice = self._get_recognizer_choice(norm_lang)
         txt, conf = "", 0.0
+        self._last_sec_used_cjk_transformer = False
 
         use_transformer = (
             choice in TRANSFORMER_OCR_MODELS
@@ -861,6 +873,10 @@ class OCREngine:
             except Exception as e:
                 print(f"[!] Transformer OCR ({choice}) fallback to EasyOCR: {e}")
                 txt, conf = "", 0.0
+
+        self._last_sec_used_cjk_transformer = bool(
+            transformer_ok and choice in ("ppocr_v6", "ppocr_v5_server")
+        )
 
         if not transformer_ok:
             if box is None and self.engine_type in ("paddle", "paddle_manga") and norm_lang in ("chs", "cht"):
@@ -1259,6 +1275,8 @@ class OCREngine:
                         msg = "正在使用 Manga-OCR CPT-flex 与高精度辅助引擎协同识别..." if use_dual_engine else "正在使用 Manga-OCR CPT-flex 批量识别日文..."
                         progress_callback(55, msg)
 
+                    from app.core.ocr.transformers_rec_wrapper import extract_line_crops_for_box, join_recognized_lines
+
                     crop_entries = []
                     for box in raw_boxes:
                         bx1 = max(0, min(box["xmin"], w_img - 1))
@@ -1267,16 +1285,56 @@ class OCREngine:
                         by2 = max(by1 + 1, min(box["ymax"], h_img))
                         crop = image[by1:by2, bx1:bx2]
                         angle = float(box.get("angle", 0.0) or 0.0)
+                        line_strips: Optional[List[np.ndarray]] = None
                         if crop.size > 0 and abs(angle) >= 8.0:
-                            crop = mask_crop_with_lines(crop, box, bx1, by1)
-                        crop_entries.append((box, crop, angle, bx1, by1, bx2, by2))
+                            box_lines = box.get("lines") or []
+                            if box_lines:
+                                vert_cnt = 0
+                                valid_cnt = 0
+                                for ln in box_lines:
+                                    try:
+                                        pts = np.asarray(ln, dtype=np.float32)
+                                        if pts.ndim == 2 and len(pts) >= 4:
+                                            valid_cnt += 1
+                                            lw = float(pts[:, 0].max() - pts[:, 0].min())
+                                            lh = float(pts[:, 1].max() - pts[:, 1].min())
+                                            if lh > lw * 1.45:
+                                                vert_cnt += 1
+                                    except Exception:
+                                        continue
+                                if valid_cnt > 0 and vert_cnt <= len(box_lines) / 2.0:
+                                    extracted = extract_line_crops_for_box(image, box=box)
+                                    if extracted:
+                                        line_strips = extracted
+                            if not line_strips:
+                                crop = mask_crop_with_lines(crop, box, bx1, by1)
+                        crop_entries.append((box, crop, angle, bx1, by1, bx2, by2, line_strips))
 
                     if getattr(self._manga_ocr, "supports_batch_crops", False) is True:
-                        pri_texts = self._manga_ocr.recognize_crops([(c, ang) for _, c, ang, *_ in crop_entries])
+                        flat_batch: List[Tuple[np.ndarray, float]] = []
+                        slot_ranges: List[Tuple[int, int, bool]] = []
+                        for _, crop, angle, _, _, _, _, line_strips in crop_entries:
+                            start = len(flat_batch)
+                            if line_strips:
+                                flat_batch.extend((s, 0.0) for s in line_strips)
+                                slot_ranges.append((start, len(flat_batch), True))
+                            else:
+                                flat_batch.append((crop, angle))
+                                slot_ranges.append((start, len(flat_batch), False))
+                        flat_texts = self._manga_ocr.recognize_crops(flat_batch)
+                        pri_texts = [
+                            join_recognized_lines(flat_texts[start:end]) if is_multi else flat_texts[start]
+                            for start, end, is_multi in slot_ranges
+                        ]
                     else:
-                        pri_texts = [self._manga_ocr.recognize_crop(c, angle=ang) for _, c, ang, *_ in crop_entries]
+                        pri_texts = [
+                            join_recognized_lines([self._manga_ocr.recognize_crop(s, angle=0.0) for s in line_strips])
+                            if line_strips
+                            else self._manga_ocr.recognize_crop(c, angle=ang)
+                            for _, c, ang, _, _, _, _, line_strips in crop_entries
+                        ]
 
-                    for (box, crop, angle, bx1, by1, bx2, by2), txt_pri in zip(crop_entries, pri_texts):
+                    for (box, crop, angle, bx1, by1, bx2, by2, _), txt_pri in zip(crop_entries, pri_texts):
                         conf_pri = max(float(box.get("conf", 0.8)), 0.95) if txt_pri else 0.0
 
                         # Check if box needs dual-engine collaboration (English titles/stats or hallucination)
@@ -1287,18 +1345,47 @@ class OCREngine:
                         box_h_px = max(1, by2 - by1)
                         box_ar = box_w_px / float(box_h_px)
                         is_wide_banner = (box_ar >= 2.5 and box_w_px >= 60)
-                        need_sec = use_dual_engine or cjk_in_pri == 0 or latin_in_pri >= 2 or is_repetitive or is_wide_banner
+                        standard_need_sec = (
+                            use_dual_engine
+                            or cjk_in_pri == 0
+                            or latin_in_pri >= 2
+                            or is_repetitive
+                            or is_wide_banner
+                        )
+                        has_null_prior = any(p in txt_pri for p in _CPT_FLEX_NULL_PRIORS)
+                        is_small_or_nonwhite = (
+                            (box_w_px * box_h_px) < 12000
+                            or min(box_w_px, box_h_px) < 90
+                            or (crop.size > 0 and float(np.median(crop)) < 235.0)
+                        )
+                        is_suspicious_long = len(txt_pri.strip()) >= 10 and is_small_or_nonwhite
+                        only_suspicious_long = is_suspicious_long and not standard_need_sec and not has_null_prior
+                        can_run_cjk_transformer = (
+                            not self._has_mock_easyocr()
+                            and self.rec_mode != "easyocr"
+                            and self._get_recognizer_choice("en") in ("ppocr_v6", "ppocr_v5_server")
+                        )
+                        need_sec = (
+                            standard_need_sec
+                            or has_null_prior
+                            or (is_suspicious_long and can_run_cjk_transformer)
+                        )
 
                         final_t, final_c = txt_pri, conf_pri
                         if need_sec and crop.size > 0:
                             txt_sec = box.get("sec_text", "")
                             conf_sec = float(box.get("sec_conf", 0.0))
                             sec_checked = bool(txt_sec)
+                            sec_used_cjk_transformer = False
                             if not txt_sec or box.get("_sec_multi") or (by2 - by1) >= 34:
                                 try:
+                                    self._last_sec_used_cjk_transformer = False
                                     if not self._has_mock_easyocr() and self.rec_mode != "easyocr":
                                         fresh_sec, fresh_conf = self._recognize_region(
                                             image, norm_lang="en", box=box, angle=angle
+                                        )
+                                        sec_used_cjk_transformer = bool(
+                                            getattr(self, "_last_sec_used_cjk_transformer", False)
                                         )
                                     else:
                                         fresh_sec, fresh_conf = self._read_block_easyocr(crop, angle=angle, is_english=True)
@@ -1309,11 +1396,49 @@ class OCREngine:
                                     if not txt_sec:
                                         txt_sec, conf_sec = "", 0.0
 
-                            # Ultra-flat wide decorative strip (ar>=8, h<=36, w>=200) where horizontal
-                            # secondary OCR detects zero characters -> discard CPT-flex blank-strip prior hallucination.
-                            if sec_checked and not txt_sec and box_ar >= 8.0 and box_h_px <= 36 and box_w_px >= 200:
-                                final_t, final_c = "", 0.0
-                            else:
+                            if sec_checked:
+                                txt_pri_eff = txt_pri
+                                conf_pri_eff = conf_pri
+                                sec_non_ws = re.sub(r"\s+", "", txt_sec)
+
+                                if has_null_prior:
+                                    kept_lines = [
+                                        ln for ln in txt_pri.splitlines()
+                                        if not any(p in ln for p in _CPT_FLEX_NULL_PRIORS)
+                                    ]
+                                    cleaned_pri = "\n".join(kept_lines).strip()
+                                    cleaned_non_ws = re.sub(r"\s+", "", cleaned_pri)
+                                    if not cleaned_pri or len(cleaned_non_ws) <= 1:
+                                        txt_pri_eff = ""
+                                        conf_pri_eff = 0.0
+                                    else:
+                                        txt_pri_eff = cleaned_pri
+
+                                if has_null_prior and not txt_pri_eff:
+                                    if len(sec_non_ws) >= 3 and conf_sec >= 0.50:
+                                        final_t, final_c = ensemble_recognize_text(
+                                            "", 0.0, txt_sec, conf_sec, target_lang=self.lang
+                                        )
+                                    else:
+                                        final_t, final_c = "", 0.0
+                                elif (
+                                    sec_used_cjk_transformer
+                                    and len(re.sub(r"\s+", "", txt_pri_eff)) >= 10
+                                    and len(sec_non_ws) <= 2
+                                    and (conf_sec < 0.75 or not any(ch in txt_pri_eff for ch in sec_non_ws))
+                                ):
+                                    final_t, final_c = "", 0.0
+                                elif not txt_sec and box_ar >= 8.0 and box_h_px <= 36 and box_w_px >= 200:
+                                    # Ultra-flat wide decorative strip (ar>=8, h<=36, w>=200) where horizontal
+                                    # secondary OCR detects zero characters -> discard CPT-flex blank-strip prior hallucination.
+                                    final_t, final_c = "", 0.0
+                                elif only_suspicious_long:
+                                    final_t, final_c = txt_pri_eff, conf_pri_eff
+                                else:
+                                    final_t, final_c = ensemble_recognize_text(
+                                        txt_pri_eff, conf_pri_eff, txt_sec, conf_sec, target_lang=self.lang
+                                    )
+                            elif not only_suspicious_long:
                                 final_t, final_c = ensemble_recognize_text(
                                     txt_pri, conf_pri, txt_sec, conf_sec, target_lang=self.lang
                                 )

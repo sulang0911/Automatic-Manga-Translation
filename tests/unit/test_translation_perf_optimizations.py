@@ -212,8 +212,8 @@ def test_local_ollama_provider_routes_ja_to_sakura_and_en_to_qwen3_fansub(monkey
         captured.append((kwargs["url"], payload))
         if payload["model"] == "sakura-14b-qwen3":
             # First call with 2 blocks simulates a 1-line merge -> triggers binary split recovery!
-            user_txt = payload["messages"][1]["content"]
-            src_lines = [ln for ln in user_txt.split("：\n", 1)[1].splitlines() if ln.strip()]
+            user_txt = payload["messages"][-1]["content"]
+            src_lines = [ln for ln in user_txt.rsplit("：\n", 1)[1].splitlines() if ln.strip()]
             if len(src_lines) == 2:
                 return SimpleNamespace(json=lambda: {"message": {"content": "合并成了一行"}})
             return SimpleNamespace(json=lambda: {"message": {"content": f"樱译:{src_lines[0]}"}})
@@ -696,4 +696,158 @@ def test_expanded_rolling_history_and_honorific_free_self_reference_glossary():
     # Honorific-free katakana names (ミカサ) are captured, while bare hiragana (いいむ) and loanwords are excluded
     assert set(captured) == {"ミカサ"}
     assert learned == {"ミカサ": "三笠"}
+
+
+def test_auto_glossary_filters_occupations_while_preserving_surnames_like_ide_and_miyashino():
+    captured: List[str] = []
+
+    class OccupationFilterProvider(BaseTranslationProvider):
+        def supports_vision(self):
+            return False
+
+        def translate_text_blocks(self, blocks, source_lang="ja", target_lang="简体中文", context=None, progress_callback=None):
+            mapping = {"井手": "井手", "桜井": "樱井", "宮篠": "宫筱"}
+            for b in blocks:
+                captured.append(b.original_text)
+                b.translated_text = mapping.get(b.original_text, b.original_text)
+            return blocks
+
+        def test_connection(self):
+            return None
+
+    mgr = TranslationManager()
+    TranslationManager.register_provider("mock_occ_filter", OccupationFilterProvider)
+    mgr.set_active_provider("mock_occ_filter", ProviderConfig(provider_name="mock_occ_filter", api_key="k"))
+
+    pages = [
+        [
+            TranslationBlock(id="1", original_text="タクシー運転手さん一番うまい店に連れてって！"),
+            TranslationBlock(id="2", original_text="整体師さんと看護師さんが来たよ"),
+            TranslationBlock(id="3", original_text="井手さんと桜井さんと宮篠さんはこちらです"),
+            TranslationBlock(id="4", original_text="もう、いいむ以外見ちゃだめ"),
+        ],
+        [
+            TranslationBlock(id="5", original_text="運転手さんありがとう"),
+            TranslationBlock(id="6", original_text="整体師さん、看護師さんお願いします"),
+            TranslationBlock(id="7", original_text="井手さん、桜井さん、宮篠さんまたね"),
+            TranslationBlock(id="8", original_text="いいむが待ってるよ"),
+        ],
+    ]
+    learned = mgr.extract_auto_glossary(pages, source_lang="japan", target_lang="简体中文")
+    assert set(captured) == {"井手", "桜井", "宮篠"}
+    assert learned == {"桜井": "樱井", "宮篠": "宫筱"}
+
+
+def test_sakura_history_chaining_context_none_non_mutation_and_token_stripping():
+    from app.core.translation.base import parse_sakura_line_response, translate_blocks_with_sakura
+
+    # 1. parse_sakura_line_response strips leaked chat template tokens & reasoning tags
+    parsed = parse_sakura_line_response("<think>internal</think>第一行<|im_end|>\n<|im_start|>第二行</s><|endoftext|>")
+    assert parsed == ["第一行", "第二行"]
+
+    # 2. context=None works cleanly
+    seen_calls: List[List[str]] = []
+
+    def fake_req_single(_url, body):
+        seen_calls.append([m["content"] for m in body["messages"]])
+        return {"message": {"content": "你好"}}
+
+    out_none = translate_blocks_with_sakura(
+        [TranslationBlock(id="n1", original_text="おはよう")],
+        "http://127.0.0.1:11434/v1",
+        "sakura-14b-qwen3",
+        None,
+        fake_req_single,
+    )
+    assert out_none[0].translated_text == "你好"
+
+    # 3. page_boundaries fallback + midpoint fallback chain recent_history[-8:] without mutating caller context
+    initial_history = [(f"前{i}", f"译前{i}") for i in range(6)]
+    caller_ctx = TranslationContext(
+        glossary={"宮篠": "宫筱"},
+        page_boundaries=[2, 2],
+        recent_history=list(initial_history),
+    )
+
+    page_split_msgs: List[List[dict]] = []
+
+    def fake_req_page_split(_url, body):
+        page_split_msgs.append(body["messages"])
+        user_txt = body["messages"][-1]["content"]
+        src_lines = [ln for ln in user_txt.rsplit("：\n", 1)[1].splitlines() if ln.strip()]
+        if len(src_lines) == 4:
+            # Force page_boundaries split
+            return {"message": {"content": "合并成一行"}}
+        return {"message": {"content": "\n".join(f"译:{ln}<|im_end|>" for ln in src_lines)}}
+
+    blks = [
+        TranslationBlock(id="b1", original_text="台詞1"),
+        TranslationBlock(id="b2", original_text="台詞2"),
+        TranslationBlock(id="b3", original_text="台詞3"),
+        TranslationBlock(id="b4", original_text="台詞4"),
+    ]
+    translate_blocks_with_sakura(blks, "http://127.0.0.1:11434/v1", "sakura-14b-qwen3", caller_ctx, fake_req_page_split)
+    assert [b.translated_text for b in blks] == ["译:台詞1", "译:台詞2", "译:台詞3", "译:台詞4"]
+    # Caller's recent_history must NEVER be mutated
+    assert caller_ctx.recent_history == initial_history
+    # Page 2 call (index 2) must see Page 1's translated pairs appended and capped at last 8 turns
+    p2_hist_user = page_split_msgs[2][1]["content"]
+    p2_hist_asst = page_split_msgs[2][2]["content"]
+    assert "台詞1" in p2_hist_user and "台詞2" in p2_hist_user
+    assert "译:台詞1" in p2_hist_asst and "译:台詞2" in p2_hist_asst
+    assert len(p2_hist_asst.splitlines()) == 8
+
+    # 4. Midpoint binary split chains left-half translations into right-half history ([-8:])
+    mid_msgs: List[List[dict]] = []
+
+    def fake_req_midpoint(_url, body):
+        mid_msgs.append(body["messages"])
+        user_txt = body["messages"][-1]["content"]
+        src_lines = [ln for ln in user_txt.rsplit("：\n", 1)[1].splitlines() if ln.strip()]
+        if len(src_lines) == 2:
+            return {"message": {"content": "合并一行"}}
+        return {"message": {"content": f"右半:{src_lines[0]}"}}
+
+    mid_ctx = TranslationContext(recent_history=list(initial_history))
+    mid_blks = [TranslationBlock(id="m1", original_text="左句"), TranslationBlock(id="m2", original_text="右句")]
+    translate_blocks_with_sakura(mid_blks, "http://127.0.0.1:11434/v1", "sakura-14b-qwen3", mid_ctx, fake_req_midpoint)
+    assert [b.translated_text for b in mid_blks] == ["右半:左句", "右半:右句"]
+    assert mid_ctx.recent_history == initial_history
+    # Right-half call (index 2) must include left-half ("左句" -> "右半:左句") in its history
+    assert "左句" in mid_msgs[2][1]["content"]
+    assert "右半:左句" in mid_msgs[2][2]["content"]
+
+
+def test_simplified_chinese_table_punctuation_normalization_and_dot_matrix_noise():
+    from app.core.pipeline.utils import (
+        classify_spurious_ocr_noise,
+        normalize_to_simplified_chinese,
+        post_process_translated_text,
+    )
+
+    # 1. Traditional -> Simplified keeps 著 in 著:/原著/著作/著名 while converting 看著/等著/著急 & 宮篠/宫筿
+    assert normalize_to_simplified_chinese("著:ぶっちぃ") == "著:ぶっちぃ"
+    assert normalize_to_simplified_chinese("原著 著作 著名") == "原著 著作 著名"
+    assert normalize_to_simplified_chinese("看著 等著 著急 說著") == "看着 等着 着急 说着"
+    assert normalize_to_simplified_chinese("宮篠") == "宫筱"
+    assert normalize_to_simplified_chinese("宫筿") == "宫筱"
+
+    # 2. post_process_translated_text strips chat tokens, fixes CJK-internal ASCII ','/':' and preserves URLs/times
+    assert post_process_translated_text(
+        "「这种尺寸,怎么可能进得去」<|im_end|>", "「こんなサイズ…」", target_lang="简体中文"
+    ) == "「这种尺寸，怎么可能进得去」"
+    assert post_process_translated_text(
+        "原著:宫筿,現在12:30访问http://example.com/a,1,000元</s>",
+        "原著:宮篠",
+        target_lang="简体中文",
+    ) == "原著：宫筱，现在12:30访问http://example.com/a,1,000元"
+
+    # 3. classify_spurious_ocr_noise drops dot-matrix QR noise while preserving multi-dot ellipses / normal text
+    assert classify_spurious_ocr_noise("•• · · · 。 • • •", 10.0, 10.0, 30.0, 30.0) == "drop"
+    assert classify_spurious_ocr_noise("• • • • • •", 10.0, 10.0, 30.0, 30.0) == "drop"
+    assert classify_spurious_ocr_noise("……", 10.0, 10.0, 20.0, 20.0) is None
+    assert classify_spurious_ocr_noise("......", 10.0, 10.0, 20.0, 20.0) is None
+    assert classify_spurious_ocr_noise(". . . .", 10.0, 10.0, 20.0, 20.0) is None
+    assert classify_spurious_ocr_noise("・・・・・・", 10.0, 10.0, 20.0, 20.0) is None
+    assert classify_spurious_ocr_noise("・ハイ", 10.0, 10.0, 20.0, 20.0) is None
 
