@@ -930,6 +930,26 @@ def extract_coherent_bubble_text_mask(
         and exact_dom >= (0.35 if dense_white_bubble else 0.45)
     )
 
+    # Unboxed white-halo text floating over dark/gray/textured artwork must never be hijacked
+    # into a solid white flat-fill patch when the exterior ring outside the halo is non-white
+    # artwork (and the crop is not a corner-grazed white oval speech bubble).
+    if eff_lum >= 225.0 and not is_corner_grazed_white_oval:
+        h_img_r, w_img_r = image.shape[:2]
+        pad_ext = max(16, min(64, int(round(max(h_img_r, w_img_r) * 0.008))))
+        ex1_r, ey1_r = max(0, px_min - pad_ext), max(0, py_min - pad_ext)
+        ex2_r, ey2_r = min(w_img_r, px_max + pad_ext), min(h_img_r, py_max + pad_ext)
+        ext_roi = image[ey1_r:ey2_r, ex1_r:ex2_r]
+        if ext_roi.size > 0:
+            ext_gray = cv2.cvtColor(ext_roi, cv2.COLOR_BGR2GRAY) if ext_roi.ndim == 3 else ext_roi
+            ext_m = np.ones_like(ext_gray, dtype=bool)
+            ext_m[py_min - ey1_r:py_max - ey1_r, px_min - ex1_r:px_max - ex1_r] = False
+            ext_vals = ext_gray[ext_m]
+            if ext_vals.size > 16 and (
+                float(np.mean(ext_vals >= 225)) < 0.65
+                or (eff_lum >= 240.0 and float(np.mean((ext_vals >= 95) & (ext_vals <= eff_lum - 12.0))) > 0.22)
+            ):
+                return None
+
     def _pack_result():
         return (tm_clean, bgr_tuple, border_arcs, is_flat_solid) if return_details else tm_clean
 
@@ -940,27 +960,210 @@ def extract_coherent_bubble_text_mask(
     bg_masked = float(np.count_nonzero(bg_mask & (stroked_mask_in_crop > 0))) / float(max(1, bg_count))
     dark_core_px = int(np.count_nonzero(gray < max(2.0, eff_lum - 10.0)))
 
-    # Unboxed white-halo text floating over dark/gray/textured artwork has its white halo
-    # covered by stroked_mask (sm_cov >= 0.65 and bg_masked >= 0.50) while the exterior
-    # ring outside the halo is non-white artwork (not a white speech bubble) and the crop is
-    # not a corner-grazed white oval speech bubble. Never let flat_white_bubble /
-    # flooded_mono_bubble hijack it into a solid white patch!
-    if eff_lum >= 225.0 and sm_cov >= 0.65 and bg_masked >= 0.50 and not is_corner_grazed_white_oval:
-        h_img_r, w_img_r = image.shape[:2]
-        pad_ext = max(16, min(56, int(round(max(h_img_r, w_img_r) * 0.007))))
-        ex1_r, ey1_r = max(0, px_min - pad_ext), max(0, py_min - pad_ext)
-        ex2_r, ey2_r = min(w_img_r, px_max + pad_ext), min(h_img_r, py_max + pad_ext)
-        ext_roi = image[ey1_r:ey2_r, ex1_r:ex2_r]
-        if ext_roi.size > 0:
-            ext_gray = cv2.cvtColor(ext_roi, cv2.COLOR_BGR2GRAY) if ext_roi.ndim == 3 else ext_roi
-            ext_m = np.ones_like(ext_gray, dtype=bool)
-            ext_m[py_min - ey1_r:py_max - ey1_r, px_min - ex1_r:px_max - ex1_r] = False
-            ext_vals = ext_gray[ext_m]
-            if ext_vals.size > 16 and float(np.mean(ext_vals >= 225)) < 0.65:
-                return None
-
     flooded_mono_bubble = (bg_masked > 0.55) and ((eff_lum < 68.0 and dark_core_px < 10) or eff_lum > 185.0)
     flat_white_bubble = (eff_lum >= 225.0 and is_flat_solid)
     if sm_cov < 0.50 or flooded_mono_bubble or dense_white_bubble or flat_white_bubble:
         return _pack_result()
     return None
+
+
+def extract_neural_block_mask(
+    text_mask: Optional[np.ndarray],
+    img_h: int,
+    img_w: int,
+    px_min: int,
+    py_min: int,
+    px_max: int,
+    py_max: int,
+    poly_mask: Optional[np.ndarray] = None,
+    prob_thresh: int = 50,
+) -> Optional[Tuple[np.ndarray, Tuple[int, int, int, int]]]:
+    """
+    Extracts the pixel-level neural text segmentation core for a single active block from CTD's
+    compact (or full-res) UNet probability map. Keeps only connected components intersecting
+    the block interior (+ small overhang tolerance) so adjacent/ignored blocks are never touched.
+    Returns (core_local_uint8, (ex1, ey1, ex2, ey2)) or None when the block has no neural hit.
+    """
+    if text_mask is None or not hasattr(text_mask, "shape") or text_mask.size == 0:
+        return None
+    if img_h <= 0 or img_w <= 0 or px_max <= px_min or py_max <= py_min:
+        return None
+
+    m_src = text_mask[:, :, 0] if text_mask.ndim == 3 else text_mask
+    mh, mw = m_src.shape[:2]
+    s_full = max(1.0, min(6.5, float(max(img_h, img_w)) / 1024.0))
+    ov_max = max(6, int(round(3.5 * s_full)))
+    ex1, ey1 = max(0, px_min - ov_max), max(0, py_min - ov_max)
+    ex2, ey2 = min(img_w, px_max + ov_max), min(img_h, py_max + ov_max)
+    roi_w, roi_h = ex2 - ex1, ey2 - ey1
+    if roi_w <= 0 or roi_h <= 0:
+        return None
+
+    if mh == img_h and mw == img_w:
+        prob_roi = m_src[ey1:ey2, ex1:ex2]
+    else:
+        sx = float(mw) / float(img_w)
+        sy = float(mh) / float(img_h)
+        M_fwd = np.array([[1.0 / sx, 0.0, -float(ex1)], [0.0, 1.0 / sy, -float(ey1)]], dtype=np.float32)
+        prob_roi = cv2.warpAffine(
+            m_src, M_fwd, (roi_w, roi_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+        )
+
+    n_bin = (prob_roi >= prob_thresh).astype(np.uint8) * 255
+    if not np.any(n_bin):
+        return None
+
+    in_box = np.zeros((roi_h, roi_w), dtype=np.uint8)
+    bx0, by0 = px_min - ex1, py_min - ey1
+    bx1, by1 = px_max - ex1, py_max - ey1
+    if poly_mask is not None and poly_mask.shape[:2] == (py_max - py_min, px_max - px_min):
+        in_box[by0:by1, bx0:bx1] = (poly_mask > 0).astype(np.uint8) * 255
+        ov = max(2, int(round(1.5 * s_full)))
+        in_box = cv2.dilate(in_box, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ov * 2 + 1, ov * 2 + 1)))
+    else:
+        ov = max(2, int(round(1.5 * s_full)))
+        in_box[
+            max(0, by0 - ov):min(roi_h, by1 + ov),
+            max(0, bx0 - ov):min(roi_w, bx1 + ov),
+        ] = 255
+
+    if not np.any(cv2.bitwise_and(n_bin, in_box)):
+        return None
+
+    n_cc, lbl, _, _ = cv2.connectedComponentsWithStats(n_bin)
+    core = np.zeros_like(n_bin)
+    for cid in range(1, n_cc):
+        comp = (lbl == cid)
+        if np.any(comp & (in_box > 0)):
+            core[comp] = 255
+
+    if not np.any(core):
+        return None
+    return core, (ex1, ey1, ex2, ey2)
+
+
+def expand_neural_inpaint_mask(
+    image: np.ndarray,
+    neural_core_page: np.ndarray,
+    active_boxes_mask: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """
+    Expands the merged page-level CTD neural text core into a ready-to-inpaint mask:
+    1) Resolution-adaptive base dilation covering upsampling & thin anti-aliased glyph edges.
+    2) Bounded pure-white outline/halo capture (gray >= 232) connected to neural strokes,
+       refusing to flood into open white art/sclera/margins and guarding external dark line art.
+    3) Subtle outer-glow fringe expansion outward from neural strokes for soft CG text glows.
+    Operates per spatial ROI so high-res 6K-8K pages stay fast and low-memory.
+    """
+    h_img, w_img = image.shape[:2]
+    out_mask = np.zeros((h_img, w_img), dtype=np.uint8)
+    if neural_core_page is None or not np.any(neural_core_page):
+        return out_mask
+
+    s_full = max(1.0, min(6.5, float(max(h_img, w_img)) / 1024.0))
+    base_dil = max(3, min(14, int(round(2.0 * s_full))))
+    max_halo_r = max(24.0, min(56.0, 9.0 * s_full))
+    aa_r = max(2, min(10, int(round(1.5 * s_full))))
+    dark_aa_r = min(2, aa_r)
+    pad = int(round(max_halo_r)) + aa_r + 16
+
+    k_base = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (base_dil * 2 + 1, base_dil * 2 + 1))
+    k_aa = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (aa_r * 2 + 1, aa_r * 2 + 1))
+    k_dark_aa = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dark_aa_r * 2 + 1, dark_aa_r * 2 + 1))
+    k3 = np.ones((3, 3), dtype=np.uint8)
+    k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+
+    sc = 8 if max(h_img, w_img) > 1536 else 1
+    if sc > 1:
+        sw, sh = max(1, (w_img + sc - 1) // sc), max(1, (h_img + sc - 1) // sc)
+        sm = (cv2.resize(neural_core_page, (sw, sh), interpolation=cv2.INTER_AREA) > 0).astype(np.uint8) * 255
+        k_g = max(3, (pad // sc) * 2 + 1)
+        sm_d = cv2.dilate(sm, cv2.getStructuringElement(cv2.MORPH_RECT, (k_g, k_g)))
+        n_rc, _, r_stats, _ = cv2.connectedComponentsWithStats(sm_d)
+        rois = [
+            (
+                max(0, int(r_stats[rcid, cv2.CC_STAT_LEFT]) * sc - pad),
+                max(0, int(r_stats[rcid, cv2.CC_STAT_TOP]) * sc - pad),
+                min(w_img, (int(r_stats[rcid, cv2.CC_STAT_LEFT]) + int(r_stats[rcid, cv2.CC_STAT_WIDTH])) * sc + pad),
+                min(h_img, (int(r_stats[rcid, cv2.CC_STAT_TOP]) + int(r_stats[rcid, cv2.CC_STAT_HEIGHT])) * sc + pad),
+            )
+            for rcid in range(1, n_rc)
+        ]
+    else:
+        nz_y, nz_x = np.nonzero(neural_core_page)
+        rois = [(
+            max(0, int(nz_x.min()) - pad),
+            max(0, int(nz_y.min()) - pad),
+            min(w_img, int(nz_x.max()) + pad + 1),
+            min(h_img, int(nz_y.max()) + pad + 1),
+        )]
+
+    for x1, y1, x2, y2 in rois:
+        core_roi = neural_core_page[y1:y2, x1:x2]
+        if not np.any(core_roi):
+            continue
+        roi_bgr = image[y1:y2, x1:x2]
+        gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY) if roi_bgr.ndim == 3 else roi_bgr
+        roi_h, roi_w = gray.shape[:2]
+        box_roi = active_boxes_mask[y1:y2, x1:x2] if active_boxes_mask is not None else None
+        base_mask = cv2.dilate(core_roi, k_base)
+        mask = base_mask.copy()
+
+        # 1. Bounded pure-white outline/halo capture connected to neural text strokes
+        dt_core = cv2.distanceTransform(cv2.bitwise_not(core_roi), cv2.DIST_L2, 3)
+        near_bright = ((gray >= 232) & (dt_core <= max_halo_r)).astype(np.uint8) * 255
+        if np.any(near_bright):
+            escape_ring = ((gray >= 232) & (dt_core > max_halo_r) & (dt_core <= max_halo_r + 6.0)).astype(np.uint8) * 255
+            esc_dil = cv2.dilate(escape_ring, k3) if np.any(escape_ring) else None
+            esc_lim = max(40, int(round(12.0 * s_full)))
+            n_hc, h_lbl, h_stats, _ = cv2.connectedComponentsWithStats(near_bright)
+            halo = np.zeros_like(near_bright)
+            for hcid in range(1, n_hc):
+                hx, hy, hw, hh, harea = [int(v) for v in h_stats[hcid]]
+                if harea < 16:
+                    continue
+                comp_h = (h_lbl == hcid)
+                if not np.any(comp_h & (base_mask > 0)):
+                    continue
+                touches_outer = (hx == 0 or hy == 0 or hx + hw >= roi_w or hy + hh >= roi_h)
+                if touches_outer:
+                    continue
+                esc_touch = int(np.count_nonzero((esc_dil > 0) & comp_h)) if esc_dil is not None else 0
+                if esc_touch > esc_lim:
+                    # Halo touches an open white area (e.g. upper white wall): cap reach cleanly
+                    halo[comp_h & (dt_core <= max(10.0, 4.5 * s_full))] = 255
+                else:
+                    halo[comp_h] = 255
+
+            if np.any(halo):
+                halo_dil = cv2.dilate(halo, k_aa)
+                # Guard sharp dark line art (bubble outlines, pupils, eyelids) outside base_mask:
+                # only allow at most 2px AA fringe into dark (<140) pixels, and 0px into dark art outside box_roi.
+                halo_dark_ok = cv2.dilate(halo, k_dark_aa)
+                halo_dil[(base_mask == 0) & (gray < 140) & (halo_dark_ok == 0)] = 0
+                if box_roi is not None:
+                    halo_dil[(box_roi == 0) & (base_mask == 0) & (gray < 110) & (halo_dark_ok == 0)] = 0
+                mask = cv2.bitwise_or(mask, halo_dil)
+
+        # 2. Soft Gaussian outer-glow fringe outward from neural text (e.g. CG/manhwa glowing captions)
+        glow_r = max(4, min(10, int(round(2.5 * min(s_full, 3.5)))))
+        k_glow = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (glow_r * 2 + 1, glow_r * 2 + 1))
+        near_glow = cv2.dilate(mask, k_glow)
+        top_k = max(31, min(55, int(round(14.0 * min(s_full, 3.5))) | 1))
+        k_top = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (top_k, top_k))
+        non_core_gray = np.where(core_roi > 0, np.uint8(255), gray)
+        bg_low = cv2.erode(non_core_gray, k_top)
+        soft_glow = (
+            (near_glow > 0)
+            & (mask == 0)
+            & (gray > 140)
+            & (gray < 232)
+            & ((gray.astype(np.int16) - bg_low.astype(np.int16)) >= 20)
+        ).astype(np.uint8) * 255
+        if np.any(soft_glow):
+            mask = cv2.bitwise_or(mask, cv2.dilate(soft_glow, k5))
+
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k5)
+        out_mask[y1:y2, x1:x2] = cv2.bitwise_or(out_mask[y1:y2, x1:x2], mask)
+
+    return out_mask

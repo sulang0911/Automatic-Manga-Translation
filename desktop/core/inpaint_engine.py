@@ -104,7 +104,8 @@ def _fill_flat_bubble_with_overhang(
     enclosing speech bubble borders or QR regions.
     """
     h_img, w_img = erased_img.shape[:2]
-    pad = max(6, min(12, dil_pixels + 6))
+    s_res = max(1.0, min(4.0, float(max(h_img, w_img)) / 2048.0))
+    pad = max(6, min(32, int(round((dil_pixels + 6) * s_res))))
     ox1 = max(0, px_min - pad)
     oy1 = max(0, py_min - pad)
     ox2 = min(w_img, px_max + pad)
@@ -130,7 +131,7 @@ def _fill_flat_bubble_with_overhang(
     if np.any(ov_tm):
         n_cc, cc_lbl, cc_stats, _ = cv2.connectedComponentsWithStats(ov_tm)
         # Allow tiny detached punctuation dots (e.g. '！' dot, '…', '。') strictly inside margin
-        max_dot_dim = max(10, min(18, dil_pixels * 4))
+        max_dot_dim = max(10, min(36, int(round(max(14, dil_pixels * 4) * s_res))))
         for cid in range(1, n_cc):
             lx, ly, lw_c, lh_c, area_c = [int(v) for v in cc_stats[cid]]
             touches_outer = (lx == 0 or ly == 0 or lx + lw_c >= ow or ly + lh_c >= oh)
@@ -195,7 +196,9 @@ class InpaintEngine:
                 onomatopoeia_mode: str = "normal",
                 max_font_size_pct: float = 0.0,
                 skip_interjections: bool = False,
-                skip_in_scene_props: bool = True, **kwargs) -> np.ndarray:
+                skip_in_scene_props: bool = True,
+                text_mask: Optional[np.ndarray] = None,
+                use_neural_mask: bool = True, **kwargs) -> np.ndarray:
         if image is None or image.size == 0 or not blocks:
             return image.copy() if image is not None else None
 
@@ -216,8 +219,35 @@ class InpaintEngine:
 
         erased_img = image.copy()
         inpaint_mask = np.zeros((h_img, w_img), dtype=np.uint8)
+        neural_core_page: Optional[np.ndarray] = None
+        neural_boxes_page: Optional[np.ndarray] = None
+        neural_mask_resolved = (text_mask is not None)
+        resolved_text_mask: Optional[np.ndarray] = text_mask
 
         base_dim = max(h_img, w_img)
+
+        def _get_neural_text_mask() -> Optional[np.ndarray]:
+            nonlocal neural_mask_resolved, resolved_text_mask
+            if neural_mask_resolved:
+                return resolved_text_mask
+            neural_mask_resolved = True
+            if (
+                use_neural_mask
+                and self.mode == "auto"
+                and base_dim >= 320
+            ):
+                try:
+                    from app.core.ocr.ctd_engine import predict_shared_ctd_text_mask
+                    resolved_text_mask = predict_shared_ctd_text_mask(image)
+                except Exception:
+                    resolved_text_mask = None
+            return resolved_text_mask
+
+        def _ensure_neural_buffers() -> None:
+            nonlocal neural_core_page, neural_boxes_page
+            if neural_core_page is None:
+                neural_core_page = np.zeros((h_img, w_img), dtype=np.uint8)
+                neural_boxes_page = np.zeros((h_img, w_img), dtype=np.uint8)
 
         from app.core.inpaint.unboxed_text_eraser import is_unboxed_text_block, erase_unboxed_text_block
         prop_indices: set = set()
@@ -255,8 +285,12 @@ class InpaintEngine:
                     continue
 
             if is_unboxed_text_block(block, erased_img):
+                _ensure_neural_buffers()
                 erased_img, unboxed_mask = erase_unboxed_text_block(
-                    erased_img, block, qr_mask=qr_mask, min_dilation=max(3, onomatopoeia_dilation)
+                    erased_img, block, qr_mask=qr_mask, min_dilation=max(3, onomatopoeia_dilation),
+                    neural_text_mask=_get_neural_text_mask,
+                    neural_core_out=neural_core_page,
+                    neural_boxes_out=neural_boxes_page,
                 )
                 if unboxed_mask is not None and np.any(unboxed_mask):
                     inpaint_mask = cv2.bitwise_or(inpaint_mask, unboxed_mask)
@@ -368,6 +402,23 @@ class InpaintEngine:
 
             block_type = block.get("type", "bubble") if isinstance(block, dict) else getattr(block, "type", "bubble")
             explicit_black_box = bool(block_bg and isinstance(block_bg, str) and block_bg.strip().lower() == "#000000")
+            # Guard against tight OCR boxes sitting entirely inside a pure-white text halo floating
+            # over shaded gray / dark artwork (so Route A + LaMa removes the halo instead of flat-filling white).
+            if is_uniform and not is_dark_bg and not explicit_black_box and crop_bg_lum >= 240.0:
+                pad_ext = max(16, min(64, int(round(base_dim * 0.008))))
+                ex1_u, ey1_u = max(0, px_min - pad_ext), max(0, py_min - pad_ext)
+                ex2_u, ey2_u = min(w_img, px_max + pad_ext), min(h_img, py_max + pad_ext)
+                ext_roi_u = erased_img[ey1_u:ey2_u, ex1_u:ex2_u]
+                if ext_roi_u.size > 0:
+                    ext_g_u = cv2.cvtColor(ext_roi_u, cv2.COLOR_BGR2GRAY) if ext_roi_u.ndim == 3 else ext_roi_u
+                    ext_m_u = np.ones_like(ext_g_u, dtype=bool)
+                    ext_m_u[py_min - ey1_u:py_max - ey1_u, px_min - ex1_u:px_max - ex1_u] = False
+                    ev_u = ext_g_u[ext_m_u]
+                    if ev_u.size > 16 and (
+                        float(np.mean(ev_u >= 225)) < 0.65
+                        or float(np.mean((ev_u >= 95) & (ev_u <= crop_bg_lum - 12.0))) > 0.22
+                    ):
+                        is_uniform = False
             if explicit_black_box or is_uniform or (block_type == "bubble" and is_uniform):
                 fill_color = target_bg_color if is_dark_bg else bg_color
                 base_mask = text_mask if np.any(text_mask) else poly_mask
@@ -376,61 +427,109 @@ class InpaintEngine:
                     base_mask, fill_color, adaptive_dil,
                 )
             else:
-                pad_s = max(12, min(64, int(round(max(h_img, w_img) * 0.007))))
-                epx_min = max(0, px_min - pad_s)
-                epy_min = max(0, py_min - pad_s)
-                epx_max = min(w_img, px_max + pad_s)
-                epy_max = min(h_img, py_max + pad_s)
-                exp_crop = erased_img[epy_min:epy_max, epx_min:epx_max]
-                eff_max_dim = max(h_img, w_img) if h_img <= w_img * 2.2 else max(w_img, int(round(w_img * 1.6)))
-                stroked_mask = get_stroked_text_mask(
-                    exp_crop,
-                    img_max_dim=eff_max_dim,
-                    seed_roi=(px_min - epx_min, py_min - epy_min, px_max - epx_min, py_max - epy_min),
-                )
-                stroked_in_crop = (
-                    stroked_mask[(py_min - epy_min):(py_max - epy_min), (px_min - epx_min):(px_max - epx_min)]
-                    if stroked_mask is not None
+                from app.core.inpaint.color_analyzer import extract_neural_block_mask
+                ntm = _get_neural_text_mask()
+                neural_hit = (
+                    extract_neural_block_mask(
+                        ntm, h_img, w_img, px_min, py_min, px_max, py_max, poly_mask=poly_mask
+                    )
+                    if ntm is not None
                     else None
                 )
-                coherent_res = extract_coherent_bubble_text_mask(
-                    erased_img, crop, px_min, py_min, px_max, py_max,
-                    tuple(int(c) for c in bg_color),
-                    poly_mask=poly_mask,
-                    stroked_mask_in_crop=stroked_in_crop,
-                    return_details=True,
+                # Fast-path flat solid monochrome speech bubbles (zero LaMa, zero speckles)
+                # before routing non-uniform / shaded / artwork-overlaid blocks to Route A.
+                coherent_flat = (
+                    extract_coherent_bubble_text_mask(
+                        erased_img, crop, px_min, py_min, px_max, py_max,
+                        tuple(int(c) for c in bg_color),
+                        poly_mask=poly_mask,
+                        return_details=True,
+                    )
+                    if neural_hit is not None
+                    else None
                 )
-                if coherent_res is not None:
-                    coherent_mask, coh_bgr, border_arcs, is_flat_solid = coherent_res
+                if coherent_flat is not None and coherent_flat[3]:
+                    coherent_mask, coh_bgr, border_arcs, _ = coherent_flat
                     has_border_arcs = bool(border_arcs is not None and np.any(border_arcs))
                     dil_r = min(adaptive_dil, 3) if has_border_arcs else min(adaptive_dil, 4)
-                    if is_flat_solid:
-                        # Direct solid-fill for flat monochrome speech bubbles prevents LaMa from
-                        # hallucinating dark streaks/dots near curved outlines or spiky shout borders.
-                        _fill_flat_bubble_with_overhang(
-                            erased_img, qr_mask, px_min, py_min, px_max, py_max,
-                            coherent_mask, list(coh_bgr), dil_r, border_arcs=border_arcs,
+                    _fill_flat_bubble_with_overhang(
+                        erased_img, qr_mask, px_min, py_min, px_max, py_max,
+                        coherent_mask, list(coh_bgr), dil_r, border_arcs=border_arcs,
+                    )
+                elif neural_hit is not None:
+                    # Route A primary path: let CTD's neural segmentation define exact text pixels,
+                    # merged across active blocks before unified halo expansion & Big-LaMa inpainting.
+                    core_loc, (nx1, ny1, nx2, ny2) = neural_hit
+                    _ensure_neural_buffers()
+                    neural_core_page[ny1:ny2, nx1:nx2] = cv2.bitwise_or(
+                        neural_core_page[ny1:ny2, nx1:nx2], core_loc
+                    )
+                    neural_boxes_page[py_min:py_max, px_min:px_max] = cv2.bitwise_or(
+                        neural_boxes_page[py_min:py_max, px_min:px_max], poly_mask
+                    )
+                else:
+                    # Fallback when neural text mask is unavailable or missed a rare tiny/stylized block
+                    pad_s = max(12, min(64, int(round(max(h_img, w_img) * 0.007))))
+                    epx_min = max(0, px_min - pad_s)
+                    epy_min = max(0, py_min - pad_s)
+                    epx_max = min(w_img, px_max + pad_s)
+                    epy_max = min(h_img, py_max + pad_s)
+                    exp_crop = erased_img[epy_min:epy_max, epx_min:epx_max]
+                    eff_max_dim = max(h_img, w_img) if h_img <= w_img * 2.2 else max(w_img, int(round(w_img * 1.6)))
+                    stroked_mask = get_stroked_text_mask(
+                        exp_crop,
+                        img_max_dim=eff_max_dim,
+                        seed_roi=(px_min - epx_min, py_min - epy_min, px_max - epx_min, py_max - epy_min),
+                    )
+                    stroked_in_crop = (
+                        stroked_mask[(py_min - epy_min):(py_max - epy_min), (px_min - epx_min):(px_max - epx_min)]
+                        if stroked_mask is not None
+                        else None
+                    )
+                    coherent_res = extract_coherent_bubble_text_mask(
+                        erased_img, crop, px_min, py_min, px_max, py_max,
+                        tuple(int(c) for c in bg_color),
+                        poly_mask=poly_mask,
+                        stroked_mask_in_crop=stroked_in_crop,
+                        return_details=True,
+                    )
+                    if coherent_res is not None:
+                        coherent_mask, coh_bgr, border_arcs, is_flat_solid = coherent_res
+                        has_border_arcs = bool(border_arcs is not None and np.any(border_arcs))
+                        dil_r = min(adaptive_dil, 3) if has_border_arcs else min(adaptive_dil, 4)
+                        if is_flat_solid:
+                            _fill_flat_bubble_with_overhang(
+                                erased_img, qr_mask, px_min, py_min, px_max, py_max,
+                                coherent_mask, list(coh_bgr), dil_r, border_arcs=border_arcs,
+                            )
+                        else:
+                            dilated = dilate_mask(coherent_mask, dil_r)
+                            if has_border_arcs:
+                                dilated = cv2.bitwise_and(dilated, cv2.bitwise_not(border_arcs))
+                            inpaint_mask[py_min:py_max, px_min:px_max] = cv2.bitwise_or(
+                                inpaint_mask[py_min:py_max, px_min:px_max], dilated
+                            )
+                    elif stroked_mask is not None:
+                        qr_exp = qr_mask[epy_min:epy_max, epx_min:epx_max]
+                        stroked_mask[qr_exp > 0] = 0
+                        inpaint_mask[epy_min:epy_max, epx_min:epx_max] = cv2.bitwise_or(
+                            inpaint_mask[epy_min:epy_max, epx_min:epx_max], stroked_mask
                         )
                     else:
-                        dilated = dilate_mask(coherent_mask, dil_r)
-                        if has_border_arcs:
-                            dilated = cv2.bitwise_and(dilated, cv2.bitwise_not(border_arcs))
+                        dilated = dilate_mask(text_mask, adaptive_dil)
+                        if not np.any(text_mask):
+                            dilated = dilate_mask(poly_mask, adaptive_dil)
                         inpaint_mask[py_min:py_max, px_min:px_max] = cv2.bitwise_or(
                             inpaint_mask[py_min:py_max, px_min:px_max], dilated
                         )
-                elif stroked_mask is not None:
-                    qr_exp = qr_mask[epy_min:epy_max, epx_min:epx_max]
-                    stroked_mask[qr_exp > 0] = 0
-                    inpaint_mask[epy_min:epy_max, epx_min:epx_max] = cv2.bitwise_or(
-                        inpaint_mask[epy_min:epy_max, epx_min:epx_max], stroked_mask
-                    )
-                else:
-                    dilated = dilate_mask(text_mask, adaptive_dil)
-                    if not np.any(text_mask):
-                        dilated = dilate_mask(poly_mask, adaptive_dil)
-                    inpaint_mask[py_min:py_max, px_min:px_max] = cv2.bitwise_or(
-                        inpaint_mask[py_min:py_max, px_min:px_max], dilated
-                    )
+
+        # Expand unified page-level Route A neural mask (with bounded white halo capture)
+        if neural_core_page is not None and np.any(neural_core_page):
+            from app.core.inpaint.color_analyzer import expand_neural_inpaint_mask
+            neural_inpaint = expand_neural_inpaint_mask(erased_img, neural_core_page, neural_boxes_page)
+            inpaint_mask = cv2.bitwise_or(inpaint_mask, neural_inpaint)
+            del neural_inpaint
+        del neural_core_page, neural_boxes_page
 
         # Explicitly zero out QR code regions from inpaint_mask
         inpaint_mask[qr_mask > 0] = 0

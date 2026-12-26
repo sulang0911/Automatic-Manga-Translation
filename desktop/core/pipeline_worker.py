@@ -72,6 +72,7 @@ class PipelineWorker(QThread):
                     self.sig_progress.emit(int(15 + pct * 0.25), msg)
 
                 blocks = ocr_eng.detect_and_recognize(original_img, progress_callback=ocr_cb)
+                ocr_text_mask = getattr(ocr_eng, "last_text_mask", None)
                 self.sig_step_done.emit("ocr", blocks)
 
                 if self.mode == "ocr_only":
@@ -149,6 +150,7 @@ class PipelineWorker(QThread):
                     progress_callback=inpaint_cb,
                     onomatopoeia_mode=onoma_mode,
                     skip_interjections=skip_interj,
+                    text_mask=locals().get("ocr_text_mask"),
                 )
                 self.sig_step_done.emit("inpaint", erased_img)
 

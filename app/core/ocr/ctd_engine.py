@@ -619,6 +619,51 @@ def _refine_light_bubble_boxes(
     return refined
 
 
+def _compact_text_mask(mask: Optional[np.ndarray], max_dim: int = 1024) -> Optional[np.ndarray]:
+    """Keeps CTD neural text probability map compact (<= 1024px, <1 MB RAM) for fast ROI upsampling."""
+    if mask is None or not hasattr(mask, "shape") or mask.size == 0:
+        return None
+    m = mask[:, :, 0] if mask.ndim == 3 else mask
+    if m.dtype != np.uint8:
+        m = np.clip(m, 0, 255).astype(np.uint8)
+    mh, mw = m.shape[:2]
+    if max(mh, mw) > max_dim:
+        sc = float(max_dim) / float(max(mh, mw))
+        m = cv2.resize(
+            m,
+            (max(1, int(round(mw * sc))), max(1, int(round(mh * sc)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    return np.ascontiguousarray(m)
+
+
+_SHARED_CTD_ENGINES: Dict[bool, "ComicTextDetectorEngine"] = {}
+
+
+def get_shared_ctd_engine(use_gpu: bool = True) -> "ComicTextDetectorEngine":
+    """Returns a process-shared ComicTextDetectorEngine instance so OCR and Inpaint share one model in VRAM."""
+    key = bool(use_gpu and (torch is not None and torch.cuda.is_available()))
+    eng = _SHARED_CTD_ENGINES.get(key)
+    if eng is None:
+        eng = ComicTextDetectorEngine(use_gpu=key)
+        _SHARED_CTD_ENGINES[key] = eng
+    return eng
+
+
+def predict_shared_ctd_text_mask(image: np.ndarray, use_gpu: bool = True) -> Optional[np.ndarray]:
+    """Lazily runs CTD's UNet segmentation branch (~0.11s GPU) to obtain a compact neural text probability map."""
+    if image is None or not hasattr(image, "shape") or image.size == 0:
+        return None
+    if not ComicTextDetectorEngine.is_available():
+        return None
+    try:
+        eng = get_shared_ctd_engine(use_gpu=use_gpu)
+        return eng.predict_text_mask(image)
+    except Exception as e:
+        logger.debug(f"Shared CTD neural mask prediction skipped: {e}")
+        return None
+
+
 class ComicTextDetectorEngine:
     """
     Wrapper around comic_text_detector.inference.TextDetector.
@@ -695,6 +740,45 @@ class ComicTextDetectorEngine:
             logger.error(f"Failed to load Comic-Text-Detector: {e}", exc_info=True)
             raise
 
+    def predict_text_mask(self, image: np.ndarray) -> Optional[np.ndarray]:
+        """
+        Runs only CTD's neural UNet text-segmentation branch (skipping YOLO NMS, DBNet polygons,
+        and OpenCV refine_mask) and returns a compact (<=1024px) uint8 probability map [0..255].
+        """
+        if image is None or not hasattr(image, "shape") or image.size == 0:
+            return None
+        self._ensure_loaded()
+        det = self._detector
+        if det is None or not hasattr(det, "net"):
+            return None
+        try:
+            from comic_text_detector.inference import preprocess_img, postprocess_mask
+            img_in, _, dw, dh = preprocess_img(
+                image,
+                input_size=det.input_size,
+                device=det.device,
+                half=getattr(det, "half", False),
+                to_tensor=(getattr(det, "backend", "torch") == "torch"),
+            )
+            grad_ctx = torch.no_grad() if torch is not None else nullcontext()
+            with grad_ctx:
+                _, mask, _ = det.net(img_in)
+            del img_in
+            mask_np = postprocess_mask(mask)
+            del mask
+            h_m, w_m = mask_np.shape[:2]
+            mask_np = mask_np[:max(1, h_m - int(dh)), :max(1, w_m - int(dw))]
+            return _compact_text_mask(mask_np, max_dim=1024)
+        except Exception as e:
+            logger.warning(f"CTD neural mask-only inference error: {e}")
+            return None
+        finally:
+            try:
+                from app.core.hardware import cleanup_gpu_memory
+                cleanup_gpu_memory(trim_ram=False)
+            except Exception:
+                pass
+
     def detect(self, image: np.ndarray) -> Tuple[List[Dict[str, Any]], Optional[np.ndarray]]:
         if image is None or image.size == 0:
             return [], None
@@ -706,6 +790,8 @@ class ComicTextDetectorEngine:
             grad_ctx = torch.no_grad() if torch is not None else nullcontext()
             with grad_ctx:
                 mask, mask_refined, blk_list = self._detector(image)
+            del mask_refined
+            mask_compact = _compact_text_mask(mask, max_dim=1024)
             del mask
         except Exception as e:
             logger.warning(f"CTD inference error: {e}", exc_info=True)
@@ -799,4 +885,4 @@ class ComicTextDetectorEngine:
                 })
 
         raw_boxes = _refine_light_bubble_boxes(raw_boxes, image)
-        return raw_boxes, mask_refined
+        return raw_boxes, mask_compact

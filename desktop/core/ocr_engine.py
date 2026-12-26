@@ -573,6 +573,7 @@ class OCREngine:
         self._manga_ocr = None
         self._ctd_detector = None
         self._last_sec_used_cjk_transformer = False
+        self.last_text_mask: Optional[np.ndarray] = None
 
     @staticmethod
     def normalize_lang(lang: Optional[str]) -> str:
@@ -591,8 +592,8 @@ class OCREngine:
             if cache_key in OCREngine._GLOBAL_CTD_CACHE:
                 self._ctd_detector = OCREngine._GLOBAL_CTD_CACHE[cache_key]
             else:
-                from app.core.ocr.ctd_engine import ComicTextDetectorEngine
-                self._ctd_detector = ComicTextDetectorEngine(use_gpu=self.use_gpu)
+                from app.core.ocr.ctd_engine import get_shared_ctd_engine
+                self._ctd_detector = get_shared_ctd_engine(use_gpu=self.use_gpu)
                 OCREngine._GLOBAL_CTD_CACHE[cache_key] = self._ctd_detector
 
     def _init_paddle(self):
@@ -1182,6 +1183,7 @@ class OCREngine:
 
         h_img, w_img = image.shape[:2]
         raw_boxes = []
+        self.last_text_mask = None
         norm_lang = self.normalize_lang(self.lang)
         is_manual = getattr(self, "is_manual", False)
         is_pure_english = (norm_lang == "en")
@@ -1196,7 +1198,8 @@ class OCREngine:
                 self._init_ctd()
                 if progress_callback:
                     progress_callback(30, "正在使用 Comic-Text-Detector 提取漫画气泡 (纯 PyTorch)...")
-                raw_boxes, _ = self._ctd_detector.detect(image)
+                raw_boxes, ctd_mask = self._ctd_detector.detect(image)
+                self.last_text_mask = ctd_mask
             except Exception as e_ctd:
                 print(f"[-] Comic-Text-Detector 未能运行: {e_ctd}，自动回退到 EasyOCR...")
                 raw_boxes = []

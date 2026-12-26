@@ -123,7 +123,10 @@ def erase_unboxed_text_block(
     block: Any,
     qr_mask: Optional[np.ndarray] = None,
     border_stop_threshold: int = 80,
-    min_dilation: int = 3
+    min_dilation: int = 3,
+    neural_text_mask: Optional[np.ndarray] = None,
+    neural_core_out: Optional[np.ndarray] = None,
+    neural_boxes_out: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
     """
     Erases text without an explicit text box from the given image.
@@ -273,6 +276,42 @@ def erase_unboxed_text_block(
         and interior_std < 9.5
         and ((border_std < 14.0) or (bg_lum > 225 and border_std < 20.0) or (bg_lum < 40 and border_std < 14.0))
     )
+
+    # Route A: For non-uniform unboxed text (artwork/shaded backgrounds), prefer CTD neural
+    # text segmentation over OpenCV stroke heuristics whenever available and matching.
+    if not is_uniform and neural_text_mask is not None and crop.ndim == 3:
+        ntm_arr = neural_text_mask() if callable(neural_text_mask) else neural_text_mask
+        if ntm_arr is not None:
+            from app.core.inpaint.color_analyzer import (
+                extract_coherent_bubble_text_mask,
+                extract_neural_block_mask,
+                expand_neural_inpaint_mask,
+            )
+            coh_check = extract_coherent_bubble_text_mask(
+                image, image[py_min:py_max, px_min:px_max], px_min, py_min, px_max, py_max,
+                tuple(bg_color), threshold=25, return_details=True,
+            )
+            if not (coh_check is not None and bool(coh_check[3])):
+                neural_hit = extract_neural_block_mask(
+                    ntm_arr, h_img, w_img, px_min, py_min, px_max, py_max
+                )
+                if neural_hit is not None:
+                    core_loc, (nx1, ny1, nx2, ny2) = neural_hit
+                    if neural_core_out is not None:
+                        neural_core_out[ny1:ny2, nx1:nx2] = cv2.bitwise_or(
+                            neural_core_out[ny1:ny2, nx1:nx2], core_loc
+                        )
+                        if neural_boxes_out is not None:
+                            neural_boxes_out[py_min:py_max, px_min:px_max] = 255
+                        return image, None
+                    tmp_core = np.zeros((h_img, w_img), dtype=np.uint8)
+                    tmp_boxes = np.zeros((h_img, w_img), dtype=np.uint8)
+                    tmp_core[ny1:ny2, nx1:nx2] = core_loc
+                    tmp_boxes[py_min:py_max, px_min:px_max] = 255
+                    contrib = expand_neural_inpaint_mask(image, tmp_core, tmp_boxes)
+                    if qr_mask is not None:
+                        contrib[qr_mask > 0] = 0
+                    return image, contrib
 
     # On non-uniform 3D/CG/shaded backgrounds, guarantee resolution-adaptive expansion around
     # OCR box so thick white text outlines/halos are never clipped by barrier checks.

@@ -414,4 +414,93 @@ def test_stroked_mask_seed_roi_protects_external_eye_while_capturing_thick_halo(
     assert sm[hy, hx] == 255, "Outer white halo belonging to in-box glyph was missed!"
 
 
+def test_route_a_neural_mask_isolates_active_block_protects_eye_and_captures_halo():
+    """
+    Route A end-to-end verification:
+    1) Compact (half-res) neural text probability map upsamples cleanly per active block and
+       strictly excludes adjacent ignored blocks' neural text pixels.
+    2) Character eye/pupil right beside the text box remains 100% unmasked.
+    3) Thick white halo around active stroked text on shaded/dark background is captured cleanly
+       by expand_neural_inpaint_mask without painting a solid white blob via InpaintEngine.
+    """
+    from app.core.inpaint.color_analyzer import extract_neural_block_mask, expand_neural_inpaint_mask
+    from desktop.core.inpaint_engine import InpaintEngine
+
+    H, W = 600, 600
+    canvas = np.full((H, W, 3), 26, dtype=np.uint8)
+    # Bright character face/sclera + dark eye pupil right beside active box
+    canvas[120:520, 355:560] = 238
+    cv2.circle(canvas, (430, 300), 18, (8, 8, 8), -1)
+
+    # Active block (x=150..340, y=140..440): dark glyphs with 26px white halo
+    neural_full = np.zeros((H, W), dtype=np.uint8)
+    for y in (190, 290, 390):
+        cv2.circle(canvas, (235, y), 42, (255, 255, 255), -1)
+        cv2.rectangle(canvas, (218, y - 16), (252, y + 16), (10, 10, 10), -1)
+        cv2.rectangle(neural_full, (214, y - 20), (256, y + 20), 220, -1)
+
+    # Separate ignored block on far left (x=25..90): also marked in neural_full, must NOT be erased!
+    cv2.rectangle(canvas, (35, 240), (75, 320), (255, 255, 255), -1)
+    cv2.rectangle(canvas, (45, 255), (65, 305), (10, 10, 10), -1)
+    cv2.rectangle(neural_full, (42, 252), (68, 308), 230, -1)
+
+    # Simulate compact CTD probability map (half-res)
+    compact_mask = cv2.resize(neural_full, (300, 300), interpolation=cv2.INTER_AREA)
+
+    res = extract_neural_block_mask(compact_mask, H, W, 150, 140, 340, 440)
+    assert res is not None
+    core_loc, (nx1, ny1, nx2, ny2) = res
+    core_page = np.zeros((H, W), dtype=np.uint8)
+    core_page[ny1:ny2, nx1:nx2] = core_loc
+    box_page = np.zeros((H, W), dtype=np.uint8)
+    box_page[140:440, 150:340] = 255
+
+    expanded = expand_neural_inpaint_mask(canvas, core_page, box_page)
+    # 1) Active text strokes & white halo are covered
+    assert expanded[290, 235] == 255
+    assert expanded[290, 198] == 255
+    # 2) Eye pupil right next to box stays 100% untouched
+    assert int(np.count_nonzero(expanded[282:318, 412:448])) == 0
+    # 3) Ignored far-left block stays 100% untouched
+    assert int(np.count_nonzero(expanded[240:320, 35:75])) == 0
+
+    # 4) End-to-end InpaintEngine with explicit text_mask uses Route A and restores dark bg (not white blob)
+    active_blk = {
+        "xmin": 150 / W * 100.0,
+        "ymin": 140 / H * 100.0,
+        "xmax": 340 / W * 100.0,
+        "ymax": 440 / H * 100.0,
+        "type": "bubble",
+        "bg_color": "#1A1A1A",
+        "original_text": "汗とおしっこと…",
+        "translated_text": "汗味和尿骚味……",
+    }
+    erased = InpaintEngine(mode="opencv_telea").inpaint(canvas, [active_blk], text_mask=compact_mask)
+    # Eye pupil preserved
+    assert int(np.mean(erased[292:308, 422:438])) < 20
+    # Ignored left block preserved
+    assert int(np.mean(erased[255:305, 45:65])) < 20
+    # Active white halo erased back to dark background (not white blob)
+    assert float(np.mean(cv2.cvtColor(erased[160:420, 185:285], cv2.COLOR_BGR2GRAY) >= 230)) < 0.05
+
+
+def test_ctd_detect_returns_compact_neural_mask():
+    """Verifies ComicTextDetectorEngine.detect returns a compact (<=1024px) neural mask instead of raw 6K mask_refined."""
+    from unittest.mock import MagicMock
+    from app.core.ocr.ctd_engine import ComicTextDetectorEngine
+
+    eng = ComicTextDetectorEngine(use_gpu=False)
+    mock_det = MagicMock()
+    big_mask = np.zeros((2048, 1440), dtype=np.uint8)
+    big_mask[400:600, 300:500] = 220
+    mock_det.return_value = (big_mask, np.zeros((2048, 1440), dtype=np.uint8), [])
+    eng._detector = mock_det
+
+    _, compact = eng.detect(np.full((2048, 1440, 3), 255, dtype=np.uint8))
+    assert compact is not None
+    assert max(compact.shape[:2]) == 1024
+    assert int(compact.max()) >= 200
+
+
+
 

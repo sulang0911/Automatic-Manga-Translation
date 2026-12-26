@@ -141,6 +141,7 @@ class BatchWorker(QThread):
                 # OCR
                 self.sig_batch_progress.emit(idx + 1, total, filename, 30, "正在识别文字...")
                 blocks = ocr_eng.detect_and_recognize(original_img)
+                ocr_text_mask = getattr(ocr_eng, "last_text_mask", None)
                 cleanup_gpu_memory(trim_ram=False)
 
                 # Translate before Inpaint so LLM-classified onomatopoeia stays un-erased when ignored
@@ -158,6 +159,7 @@ class BatchWorker(QThread):
                     feather_radius=self.config.get("feather_radius", 4),
                     onomatopoeia_mode=onoma_mode,
                     skip_interjections=skip_interj,
+                    text_mask=ocr_text_mask,
                 )
                 cleanup_gpu_memory(trim_ram=True)
 
