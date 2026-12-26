@@ -227,26 +227,28 @@ class PaddleOCREngine(BaseOCREngine):
                     except Exception:
                         continue
 
-        # Decoupled recognition: Manga-OCR for Japanese text crops
+        # Decoupled recognition: Manga-OCR CPT-flex for Japanese text crops (fail-fast, per-page batch)
         if self.use_manga_ocr and (self.lang == "japan" or target_lang in ("japan", "ja")):
-            try:
-                from app.core.ocr.manga_ocr_wrapper import get_manga_ocr
-                if self._manga_ocr is None:
-                    self._manga_ocr = get_manga_ocr(force_cpu=self.force_cpu)
-                if progress_callback:
-                    progress_callback(55, "正在使用 Manga-OCR 高精度识别日文...")
-                for box in raw_boxes:
-                    bx1 = max(0, min(box["xmin"], w_img - 1))
-                    by1 = max(0, min(box["ymin"], h_img - 1))
-                    bx2 = max(bx1 + 1, min(box["xmax"], w_img))
-                    by2 = max(by1 + 1, min(box["ymax"], h_img))
-                    crop = image[by1:by2, bx1:bx2]
-                    txt = self._manga_ocr.recognize_crop(crop, angle=box.get("angle", 0.0))
-                    if txt:
-                        box["text"] = txt
-                        box["conf"] = max(float(box.get("conf", 0.8)), 0.95)
-            except Exception as e:
-                logger.warning(f"Manga-OCR decoupled recognition failed, keeping PaddleOCR text: {e}")
+            from app.core.ocr.manga_ocr_wrapper import get_manga_ocr
+            if self._manga_ocr is None:
+                self._manga_ocr = get_manga_ocr(force_cpu=self.force_cpu)
+            if progress_callback:
+                progress_callback(55, "正在使用 Manga-OCR CPT-flex 批量识别日文...")
+            crop_pairs = []
+            for box in raw_boxes:
+                bx1 = max(0, min(box["xmin"], w_img - 1))
+                by1 = max(0, min(box["ymin"], h_img - 1))
+                bx2 = max(bx1 + 1, min(box["xmax"], w_img))
+                by2 = max(by1 + 1, min(box["ymax"], h_img))
+                crop_pairs.append((image[by1:by2, bx1:bx2], float(box.get("angle", 0.0) or 0.0)))
+            if getattr(self._manga_ocr, "supports_batch_crops", False) is True:
+                texts = self._manga_ocr.recognize_crops(crop_pairs)
+            else:
+                texts = [self._manga_ocr.recognize_crop(c, angle=ang) for c, ang in crop_pairs]
+            for box, txt in zip(raw_boxes, texts):
+                if txt:
+                    box["text"] = txt
+                    box["conf"] = max(float(box.get("conf", 0.8)), 0.95)
 
         # Filter spurious OCR boxes falling inside QR codes
         qr_regions = None

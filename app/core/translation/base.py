@@ -146,7 +146,7 @@ def build_sakura_messages(
                 re.sub(r'\s+', ' ', collapse_ocr_repetitions((s or "").strip())),
                 re.sub(r'\s+', ' ', (d or "").strip()),
             )
-            for s, d in context.recent_history[-4:]
+            for s, d in context.recent_history[-8:]
             if (s or "").strip() and (d or "").strip()
         ]
         if hist_pairs:

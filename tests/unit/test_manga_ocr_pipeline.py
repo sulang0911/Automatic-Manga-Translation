@@ -261,3 +261,126 @@ class TestOversizedFontSkip:
         assert len(out_blocks) == 1
         assert out_blocks[0]["original_text"] == "おはよう、元気？"
         assert 2.0 <= out_blocks[0]["font_size_pct"] < 5.0
+
+
+class TestMangaOCRCptFlexIntegration:
+    def test_defaults_and_modelscope_cache_and_download(self, tmp_path):
+        import sys
+        import types
+        from app.core.ocr.manga_ocr_wrapper import DEFAULT_CPT_FLEX_MODEL_ID, _REQUIRED_CPT_FILES
+
+        rec = MangaOCRRecognizer(force_cpu=True, cache_dir=tmp_path / "cpt_cache")
+        assert rec.pretrained_path == DEFAULT_CPT_FLEX_MODEL_ID
+        assert rec.supports_batch_crops is True
+
+        # 1) Cache miss -> automatically downloads from ModelScope into cache_dir
+        dl_calls = []
+
+        def fake_snapshot_download(repo_id, local_dir=None):
+            dl_calls.append((repo_id, local_dir))
+            p = tmp_path / "cpt_cache"
+            p.mkdir(parents=True, exist_ok=True)
+            for fname in _REQUIRED_CPT_FILES:
+                (p / fname).write_bytes(b"ok")
+            return str(p)
+
+        fake_ms = types.ModuleType("modelscope")
+        fake_ms.snapshot_download = fake_snapshot_download
+        with patch.dict(sys.modules, {"modelscope": fake_ms}):
+            resolved = rec._resolve_model_dir()
+        assert resolved == tmp_path / "cpt_cache"
+        assert dl_calls == [(DEFAULT_CPT_FLEX_MODEL_ID, str(tmp_path / "cpt_cache"))]
+
+        # 2) Cache hit -> zero network/ModelScope calls
+        dl_calls.clear()
+        with patch.dict(sys.modules, {"modelscope": fake_ms}):
+            resolved2 = rec._resolve_model_dir()
+        assert resolved2 == tmp_path / "cpt_cache"
+        assert dl_calls == []
+
+    def test_fail_fast_no_legacy_fallback_when_missing_package_or_weights(self, tmp_path):
+        import sys
+        import types
+
+        # Missing manga_ocr_cpt package -> must raise RuntimeError directly (never fallback to kha-white)
+        rec = MangaOCRRecognizer(force_cpu=True, cache_dir=tmp_path / "empty")
+        with patch.dict(sys.modules, {"manga_ocr_cpt": None}):
+            with pytest.raises(RuntimeError, match="manga-ocr-cpt"):
+                rec._ensure_loaded()
+
+        # Missing modelscope when cache is empty -> must raise RuntimeError directly
+        rec2 = MangaOCRRecognizer(force_cpu=True, cache_dir=tmp_path / "empty2")
+        fake_cpt = types.ModuleType("manga_ocr_cpt")
+        fake_cpt.MangaOcrCPT = MagicMock()
+        with patch.dict(sys.modules, {"manga_ocr_cpt": fake_cpt, "modelscope": None}):
+            with pytest.raises(RuntimeError, match="modelscope"):
+                rec2._ensure_loaded()
+        assert not fake_cpt.MangaOcrCPT.called
+
+        # ModelScope download failure -> must raise RuntimeError directly
+        rec3 = MangaOCRRecognizer(force_cpu=True, cache_dir=tmp_path / "empty3")
+        fake_ms_fail = types.ModuleType("modelscope")
+        fake_ms_fail.snapshot_download = MagicMock(side_effect=OSError("network down"))
+        with patch.dict(sys.modules, {"manga_ocr_cpt": fake_cpt, "modelscope": fake_ms_fail}):
+            with pytest.raises(RuntimeError, match="ModelScope"):
+                rec3._ensure_loaded()
+
+    def test_single_pass_per_page_batching_in_wrapper_and_ocr_engine(self, tmp_path):
+        import sys
+        import types
+        from app.core.ocr.manga_ocr_wrapper import _REQUIRED_CPT_FILES
+
+        # Prepare valid fake cache dir so _ensure_loaded succeeds with mocked MangaOcrCPT
+        cache_dir = tmp_path / "cpt_ready"
+        cache_dir.mkdir()
+        for fname in _REQUIRED_CPT_FILES:
+            (cache_dir / fname).write_bytes(b"ok")
+
+        batch_calls = []
+
+        class FakeCptModel:
+            def __init__(self, model_dir, device=None):
+                self.model_dir = model_dir
+                self.device = device
+
+            def __call__(self, images):
+                assert isinstance(images, list)
+                batch_calls.append(len(images))
+                return [f"セリフ{i}" for i in range(1, len(images) + 1)]
+
+        fake_cpt = types.ModuleType("manga_ocr_cpt")
+        fake_cpt.MangaOcrCPT = FakeCptModel
+
+        rec = MangaOCRRecognizer(force_cpu=True, cache_dir=cache_dir)
+        c1 = np.full((40, 40, 3), 255, dtype=np.uint8)
+        tiny = np.full((2, 2, 3), 255, dtype=np.uint8)
+        c2 = np.full((50, 40, 3), 255, dtype=np.uint8)
+
+        with patch.dict(sys.modules, {"manga_ocr_cpt": fake_cpt}):
+            outs = rec.recognize_crops([(c1, 0.0), (tiny, 0.0), (c2, 20.0)])
+
+        assert outs == ["セリフ1", "", "セリフ2"]
+        assert batch_calls == [2]  # Single batched call for the entire page!
+
+        # End-to-end OCREngine CTD Japanese path must invoke recognize_crops once per page
+        batch_calls.clear()
+        eng = OCREngine(
+            engine_type="ctd", use_gpu=False, lang="japan", is_manual=True,
+            enable_ensemble_detection=False, enable_ensemble_recognition=False,
+        )
+        mock_ctd = MagicMock()
+        mock_ctd.detect.return_value = ([
+            {"xmin": 20, "ymin": 20, "xmax": 100, "ymax": 120, "text": "", "conf": 0.95, "angle": 0.0, "line_count": 1,
+             "polygon": [[20, 20], [100, 20], [100, 120], [20, 120]], "lines": []},
+            {"xmin": 280, "ymin": 260, "xmax": 360, "ymax": 360, "text": "", "conf": 0.95, "angle": 0.0, "line_count": 1,
+             "polygon": [[280, 260], [360, 260], [360, 360], [280, 360]], "lines": []},
+        ], None)
+        eng._ctd_detector = mock_ctd
+        eng._manga_ocr = rec
+
+        page = np.full((400, 400, 3), 255, dtype=np.uint8)
+        blocks = eng.detect_and_recognize(page)
+        assert len(blocks) == 2
+        assert {b["original_text"] for b in blocks} == {"セリフ1", "セリフ2"}
+        assert batch_calls == [2]  # One single batched CPT-flex forward pass for both bubbles!
+

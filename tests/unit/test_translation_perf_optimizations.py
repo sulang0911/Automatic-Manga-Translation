@@ -641,3 +641,59 @@ def test_local_ollama_recommended_batch_limits_and_unload(monkeypatch):
 
     assert tbase.unload_local_ollama_model("http://127.0.0.1:11434/v1") is True
     assert posted == [("http://127.0.0.1:11434/api/generate", {"model": "sakura-14b-qwen3:latest", "keep_alive": 0})]
+
+
+def test_expanded_rolling_history_and_honorific_free_self_reference_glossary():
+    from app.core.config import LOCAL_FANSUB_SYSTEM_PROMPT
+    from app.core.translation.base import build_sakura_messages
+
+    assert "ハメ撮り" in LOCAL_FANSUB_SYSTEM_PROMPT
+    assert "跨气泡" in LOCAL_FANSUB_SYSTEM_PROMPT
+
+    mgr = TranslationManager()
+    sample_blocks = [
+        TranslationBlock(id=f"b{i}", original_text=f"台詞{i}", translated_text=f"台词{i}")
+        for i in range(12)
+    ]
+    mgr._record_recent_history(sample_blocks)
+    assert len(mgr._chapter_context.recent_history) == 10
+    summary = mgr._build_rolling_summary("", mgr._chapter_context.recent_history)
+    assert "台詞2 => 台词2" in summary and "台詞11 => 台词11" in summary
+
+    sakura_msgs = build_sakura_messages(
+        [TranslationBlock(id="cur", original_text="こんにちは")],
+        mgr._chapter_context,
+    )
+    assert len(sakura_msgs[1]["content"].splitlines()) == 9  # header + 8 history lines
+
+    captured: List[str] = []
+
+    class SelfRefProvider(BaseTranslationProvider):
+        def supports_vision(self):
+            return False
+
+        def translate_text_blocks(self, blocks, source_lang="ja", target_lang="简体中文", context=None, progress_callback=None):
+            mapping = {"いいむ": "莉莉姆", "ミカサ": "三笠"}
+            for b in blocks:
+                captured.append(b.original_text)
+                b.translated_text = mapping.get(b.original_text, b.original_text)
+            return blocks
+
+        def translate_vision(self, image_bytes, target_lang="简体中文", source_lang=None, progress_callback=None):
+            return []
+
+        def test_connection(self):
+            return None
+
+    TranslationManager.register_provider("mock_self_ref", SelfRefProvider)
+    mgr.set_active_provider("mock_self_ref", ProviderConfig(provider_name="mock_self_ref", api_key="k"))
+    pages = [
+        [TranslationBlock(id="1", original_text="もう、いいむ以外見ちゃだめ。ミカサの番だよ。それなのにエッチはダメ")],
+        [TranslationBlock(id="2", original_text="いいむ以外でおちんちん勃起せないで！ミカサが来た。それなのにオナニーは")],
+        [TranslationBlock(id="3", original_text="いいむが大きくしてあげる。ミカサは強い。それなのにエッチした")],
+    ]
+    learned = mgr.extract_auto_glossary(pages, source_lang="japan", target_lang="简体中文")
+    # Honorific-free katakana names (ミカサ) are captured, while bare hiragana (いいむ) and loanwords are excluded
+    assert set(captured) == {"ミカサ"}
+    assert learned == {"ミカサ": "三笠"}
+

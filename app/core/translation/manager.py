@@ -356,8 +356,41 @@ class TranslationManager:
     _AUTO_GLOSSARY_JA_KANJI_RE = re.compile(r'([おご]?)(?<![一-龥])([一-龥]{2,4})(ちゃん|くん|君|さん|様|先生|先輩)')
     _AUTO_GLOSSARY_JA_KATA_RE = re.compile(r'(?<![ァ-ヶー])([ァ-ヶ][ァ-ヶー]{1,7})(ちゃん|くん|君|さん|様|先生|先輩)')
     _AUTO_GLOSSARY_JA_HIRA_RE = re.compile(r'(?<![ぁ-んー])([ぁ-ん][ぁ-んー]{1,3})(ちゃん|くん|君|さん|様|先生|先輩)')
+    # Honorific-free recurring katakana character names (must appear >=3x across >=2 pages;
+    # bare hiragana without honorifics is excluded to avoid OCR-corrupted/ambiguous guesses)
+    _AUTO_GLOSSARY_JA_SELF_KATA_RE = re.compile(
+        r'(?:^|[\s、。，．！？!?「」『』（）()…・])([ァ-ヶ][ァ-ヶー]{2,5})(?=の|は|が|を|に|って|以外|だけ|も|と[\s、。！？])'
+    )
+    _AUTO_GLOSSARY_JA_LOAN_STOP = frozenset({
+        "エッチ", "オナニー", "マッサージ", "セックス", "フェラ", "パイズリ", "クリトリス",
+        "アナル", "マンコ", "チンポ", "チンコ", "オチンチン", "オマンコ", "オッパイ",
+        "パンツ", "ブラ", "スカート", "シャツ", "ベッド", "トイレ", "シャワー", "スマホ",
+        "カメラ", "ビデオ", "ゲーム", "アニメ", "マンガ", "テスト", "バイト", "クラス",
+        "ホテル", "マンション", "アパート", "レストラン", "カフェ", "コンビニ", "スーパー",
+        "メール", "ライン", "ツイッター", "ネット", "テレビ", "ラジオ", "パソコン",
+        "オイル", "ローション", "クリーム", "タオル", "シーツ", "クッション", "カーテン",
+        "ドスケベ", "スケベ", "エロ", "エロス", "ヤバイ", "マジ", "ガチ", "ダメ", "ムリ",
+        "ホント", "チョット", "モット", "ズット", "ヤッパ", "ダッテ", "ミンナ", "アナタ",
+        "アンタ", "ワタシ", "アタシ", "ボク", "オレ", "キミ", "センパイ", "センセイ",
+        "ママ", "パパ", "サンタ", "メイド", "エルフ", "ゴブリン", "オーク", "スライム",
+        "マジック", "スキル", "レベル", "ステータス", "ギルド", "ダンジョン", "パーティー",
+        "ハメ撮", "ワンチャン", "スペシャル", "サービス", "ストレス", "スタッフ", "ポイント",
+        "テクニック", "リズム", "バランス", "チャンス", "ピンチ", "ショック", "テンション",
+        "イメージ", "パターン", "タイプ", "サイズ", "ペース", "コース", "メニュー", "ルーム",
+        "キス", "ハグ", "デート", "ラブ", "ハート", "ピンク", "ミルク", "ジュース", "コーヒー",
+        "ビール", "ワイン", "ケーキ", "チョコ", "アイス", "フルーツ", "サラダ", "ランチ",
+        "ディナー", "モーニング", "ナイト", "タイム", "ライフ", "ワールド", "ストーリー",
+        "メンバー", "リーダー", "キャプテン", "マネージャー", "プロデューサー", "アイドル",
+        "ヒーロー", "ヒロイン", "ライバル", "パートナー", "フレンド", "ファミリー", "ベビー",
+        "ボディ", "スタイル", "ライン", "カーブ", "ヒップ", "バスト", "ウエスト", "ネック",
+        "リップ", "キッス", "タッチ", "ソフト", "ハード", "ディープ", "ホット", "ウェット",
+        "セクシー", "キューティ", "ビューティ", "ハッピー", "ラッキー", "サプライズ",
+        "イッパイ", "オネガイ", "ゴメン", "アリガト", "オハヨウ", "コンバンハ", "サヨナラ",
+        "コンナ", "ソンナ", "アンナ", "ドンナ", "ナンカ", "ドウシテ", "ホントウ", "ゼッタイ",
+        "イキソウ", "キモチ", "ヤメテ", "マッテ", "ダメッ", "イタイ", "アツイ", "カタイ",
+    })
 
-    def _record_recent_history(self, blocks: List[TranslationBlock], max_items: int = 4) -> None:
+    def _record_recent_history(self, blocks: List[TranslationBlock], max_items: int = 10) -> None:
         """Persists trailing translated dialogue pairs on chapter context for cross-page continuity."""
         pairs = list(getattr(self._chapter_context, "recent_history", None) or [])
         for b in blocks:
@@ -374,7 +407,7 @@ class TranslationManager:
             return base_summary
         hist_lines = "\n".join(
             f"- {s} => {d}"
-            for s, d in recent_history[-4:]
+            for s, d in recent_history[-10:]
             if (s or "").strip() and (d or "").strip()
         )
         if not hist_lines:
@@ -518,7 +551,7 @@ class TranslationManager:
         like Xちゃん/Xさん/Xくん/X-san/X-chan) and resolves consistent canonical translations
         in a single lightweight LLM call, merging into chapter glossary without overwriting user terms.
         """
-        from collections import Counter
+        from collections import Counter, defaultdict
         from app.core.pipeline.utils import clean_translation_syntax
 
         if not pages_blocks:
@@ -534,8 +567,10 @@ class TranslationManager:
             return {}
 
         ja_counts: Counter = Counter()
+        ja_self_counts: Counter = Counter()
+        ja_self_pages: Dict[str, set] = defaultdict(set)
         en_counts: Counter = Counter()
-        for blks in pages_blocks:
+        for page_idx, blks in enumerate(pages_blocks):
             for b in (blks or []):
                 txt = (b.original_text if isinstance(b, TranslationBlock) else (b.get("original_text") or "")).strip()
                 if not txt:
@@ -551,7 +586,7 @@ class TranslationManager:
                 for stem, hon in self._AUTO_GLOSSARY_JA_KATA_RE.findall(txt):
                     if stem[0] in self._AUTO_GLOSSARY_JA_SMALL_START or len(stem.replace("ー", "")) < 2:
                         continue
-                    if stem in self._AUTO_GLOSSARY_JA_STOP or (stem + hon) in self._AUTO_GLOSSARY_JA_STOP:
+                    if stem in self._AUTO_GLOSSARY_JA_STOP or stem in self._AUTO_GLOSSARY_JA_LOAN_STOP or (stem + hon) in self._AUTO_GLOSSARY_JA_STOP:
                         continue
                     ja_counts[stem] += 1
                 for stem, hon in self._AUTO_GLOSSARY_JA_HIRA_RE.findall(txt):
@@ -564,6 +599,12 @@ class TranslationManager:
                     if stem in self._AUTO_GLOSSARY_JA_STOP or (stem + hon) in self._AUTO_GLOSSARY_JA_STOP:
                         continue
                     ja_counts[stem] += 1
+                # Recurring honorific-free katakana character names (e.g. 'ミカサ', 'サヤカ')
+                for stem in self._AUTO_GLOSSARY_JA_SELF_KATA_RE.findall(txt):
+                    if stem[0] in self._AUTO_GLOSSARY_JA_SMALL_START or stem in self._AUTO_GLOSSARY_JA_STOP or stem in self._AUTO_GLOSSARY_JA_LOAN_STOP:
+                        continue
+                    ja_self_counts[stem] += 1
+                    ja_self_pages[stem].add(page_idx)
                 # English honorific stems: e.g. Hisui-san, Ruri-chan, Goda-sensei
                 for stem, _hon in re.findall(r'\b([A-Za-z]{3,16})-(san|chan|kun|sensei|sama|senpai)\b', txt, re.I):
                     up = stem.upper()
@@ -574,6 +615,10 @@ class TranslationManager:
                     if m.upper() not in self._AUTO_GLOSSARY_EN_STOP:
                         en_counts[m] += 1
 
+        for stem, cnt in ja_self_counts.items():
+            if cnt >= 3 and len(ja_self_pages[stem]) >= 2 and stem not in ja_counts:
+                ja_counts[stem] = cnt
+
         existing = self._chapter_context.glossary or {}
         candidates: List[str] = []
         for term, cnt in ja_counts.most_common(max_terms * 2):
@@ -583,7 +628,7 @@ class TranslationManager:
             if cnt >= 2 and term not in existing and term.lower() not in {k.lower() for k in existing}:
                 candidates.append(term)
         candidates = candidates[:max_terms]
-        if len(candidates) < 2:
+        if not candidates:
             return {}
 
         probe_blocks = [

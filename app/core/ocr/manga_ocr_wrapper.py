@@ -1,13 +1,13 @@
 """
 app/core/ocr/manga_ocr_wrapper.py
-High-precision Manga-OCR recognizer wrapper for Japanese manga text.
-Handles model loading, PyTorch 2.5/transformers compatibility, crop orientation correction,
-and memory safety.
+High-precision Japanese manga OCR recognizer backed by muscgab/manga-ocr-base-CPT-flex.
+Handles automatic ModelScope download/caching, per-page GPU batching, slanted crop upright
+rotation, dense multi-line horizontal splitting, and strict fail-fast loading (no fallback
+to legacy kha-white/manga-ocr-base).
 """
-import os
-import sys
 import logging
 from contextlib import nullcontext
+from pathlib import Path
 from typing import Optional, Union, List, Tuple
 import numpy as np
 from PIL import Image
@@ -17,6 +17,10 @@ except ImportError:
     torch = None
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_CPT_FLEX_MODEL_ID = "muscgab/manga-ocr-base-CPT-flex"
+DEFAULT_CPT_FLEX_CACHE_DIR = Path.home() / ".cache" / "manga-ocr" / "manga-ocr-base-CPT-flex"
+_REQUIRED_CPT_FILES = ("model.safetensors", "config.json", "nar_vocabulary_6817.json")
 
 # Global singleton instance
 _GLOBAL_MANGA_OCR_INSTANCE = None
@@ -34,50 +38,165 @@ def get_manga_ocr(force_cpu: bool = False):
 
 class MangaOCRRecognizer:
     """
-    Wrapper around kha-white/manga-ocr with error tolerance,
-    automatic angle correction for slanted dialogue crops, and safe GPU/CPU management.
+    Wrapper around muscgab/manga-ocr-base-CPT-flex (via manga-ocr-cpt) with:
+    - Automatic ModelScope download and local caching
+    - Single-pass per-page GPU batch inference via recognize_crops()
+    - Automatic upright rotation for slanted dialogue crops
+    - Strict fail-fast behavior (raises directly if CPT-flex or weights are unavailable)
     """
 
-    def __init__(self, force_cpu: bool = False, pretrained_path: str = "kha-white/manga-ocr-base"):
+    supports_batch_crops: bool = True
+
+    def __init__(
+        self,
+        force_cpu: bool = False,
+        pretrained_path: str = DEFAULT_CPT_FLEX_MODEL_ID,
+        cache_dir: Optional[Union[str, Path]] = None,
+    ):
         self.force_cpu = force_cpu
-        self.pretrained_path = pretrained_path
+        self.pretrained_path = pretrained_path or DEFAULT_CPT_FLEX_MODEL_ID
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else None
         self._mocr = None
+        self._supports_batch = False
         self._load_error = None
 
     @classmethod
     def is_available(cls) -> bool:
-        """Checks whether manga_ocr library is installed and importable."""
+        """Checks whether manga_ocr_cpt library is installed and importable."""
         try:
-            import manga_ocr
+            import manga_ocr_cpt  # noqa: F401
             return True
         except ImportError:
             return False
+
+    @classmethod
+    def _has_required_files(cls, directory: Path) -> bool:
+        return directory.is_dir() and all((directory / fname).is_file() for fname in _REQUIRED_CPT_FILES)
+
+    def _resolve_model_dir(self) -> Path:
+        """
+        Resolves the local CPT-flex model directory, automatically downloading from
+        ModelScope into the local cache if missing. Raises RuntimeError on failure.
+        """
+        raw_path = str(self.pretrained_path).strip()
+        local_candidate = Path(raw_path)
+        if local_candidate.exists():
+            if self._has_required_files(local_candidate):
+                return local_candidate
+            raise RuntimeError(
+                f"本地 manga-ocr-base-CPT-flex 目录缺少必要文件 {_REQUIRED_CPT_FILES}: {local_candidate}"
+            )
+
+        if self.cache_dir is not None:
+            target_dir = self.cache_dir
+        elif raw_path in (DEFAULT_CPT_FLEX_MODEL_ID, "flex"):
+            target_dir = DEFAULT_CPT_FLEX_CACHE_DIR
+        else:
+            target_dir = Path.home() / ".cache" / "manga-ocr" / Path(raw_path).name
+
+        if self._has_required_files(target_dir):
+            return target_dir
+
+        repo_id = DEFAULT_CPT_FLEX_MODEL_ID if raw_path == "flex" else raw_path
+        try:
+            from modelscope import snapshot_download
+        except ImportError as exc:
+            raise RuntimeError(
+                f"缺少 modelscope，无法从 ModelScope 自动下载 {repo_id}；"
+                f"请先安装 modelscope，或手动将权重放置到 {target_dir}"
+            ) from exc
+
+        logger.info(f"Downloading '{repo_id}' from ModelScope to '{target_dir}'...")
+        target_dir.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            snapshot_download(repo_id, local_dir=str(target_dir))
+        except Exception as exc:
+            raise RuntimeError(
+                f"从 ModelScope 自动下载 {repo_id} 失败: {exc}"
+            ) from exc
+
+        if not self._has_required_files(target_dir):
+            raise RuntimeError(
+                f"ModelScope 下载 {repo_id} 后目录仍缺少必要文件 {_REQUIRED_CPT_FILES}: {target_dir}"
+            )
+        return target_dir
 
     def _ensure_loaded(self):
         if self._mocr is not None:
             return
         if self._load_error is not None:
-            raise RuntimeError(f"Manga-OCR previously failed to load: {self._load_error}")
+            raise RuntimeError(f"Manga-OCR (CPT-flex) previously failed to load: {self._load_error}")
 
         try:
-            # Compatibility patch for PyTorch 2.5 + transformers 4.49+ CVE check
             try:
-                import transformers.modeling_utils
-                transformers.modeling_utils.check_torch_load_is_safe = lambda: None
-            except Exception:
-                pass
+                from manga_ocr_cpt import MangaOcrCPT
+            except ImportError as exc:
+                raise RuntimeError(
+                    "未安装 manga-ocr-cpt，无法加载默认日文 OCR (manga-ocr-base-CPT-flex)。"
+                    "请执行: pip install --no-deps git+https://github.com/muscgab/manga-ocr-CPT"
+                ) from exc
 
-            import manga_ocr
-            logger.info(f"Loading Manga-OCR from '{self.pretrained_path}' (force_cpu={self.force_cpu})...")
-            self._mocr = manga_ocr.MangaOcr(
-                pretrained_model_name_or_path=self.pretrained_path,
-                force_cpu=self.force_cpu
+            model_dir = self._resolve_model_dir()
+            device = "cpu" if self.force_cpu else None
+            logger.info(
+                f"Loading Manga-OCR CPT-flex from '{model_dir}' (force_cpu={self.force_cpu})..."
             )
-            logger.info("Manga-OCR loaded successfully.")
+            self._mocr = MangaOcrCPT(str(model_dir), device=device)
+            self._supports_batch = True
+            logger.info("Manga-OCR CPT-flex loaded successfully.")
         except Exception as e:
             self._load_error = str(e)
-            logger.error(f"Failed to initialize Manga-OCR: {e}", exc_info=True)
+            logger.error(f"Failed to initialize Manga-OCR CPT-flex: {e}", exc_info=True)
             raise
+
+    @staticmethod
+    def _prepare_pil_crop(crop: Union[np.ndarray, Image.Image], angle: float = 0.0) -> Optional[Image.Image]:
+        """Converts BGR numpy array / PIL image to RGB PIL Image and levels slanted crops."""
+        if crop is None:
+            return None
+
+        if isinstance(crop, np.ndarray):
+            if crop.size == 0:
+                return None
+            if crop.ndim == 2:
+                pil_img = Image.fromarray(crop).convert("RGB")
+            elif crop.ndim == 3:
+                if crop.shape[2] == 3:
+                    rgb = np.ascontiguousarray(crop[:, :, ::-1])
+                    pil_img = Image.fromarray(rgb)
+                elif crop.shape[2] == 4:
+                    rgba = np.ascontiguousarray(crop[:, :, [2, 1, 0, 3]])
+                    pil_img = Image.fromarray(rgba).convert("RGB")
+                else:
+                    pil_img = Image.fromarray(crop).convert("RGB")
+            else:
+                return None
+        elif isinstance(crop, Image.Image):
+            pil_img = crop.convert("RGB")
+        else:
+            return None
+
+        if pil_img.width < 4 or pil_img.height < 4:
+            return None
+
+        # Rotate upright if slanted (OpenCV positive CW-downward angle needs CCW +angle to level)
+        if abs(angle) >= 15.0:
+            pil_img = pil_img.rotate(
+                angle, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=(255, 255, 255)
+            )
+        return pil_img
+
+    def _run_model_batch(self, images: List[Image.Image]) -> List[str]:
+        if not images:
+            return []
+        grad_ctx = torch.no_grad() if torch is not None else nullcontext()
+        with grad_ctx:
+            if self._supports_batch:
+                raw_outputs = self._mocr(images)
+                if isinstance(raw_outputs, str):
+                    raw_outputs = [raw_outputs]
+                return [self._clean_text(t) for t in raw_outputs]
+            return [self._clean_text(self._mocr(img)) for img in images]
 
     def recognize_crop(self, crop: Union[np.ndarray, Image.Image], angle: float = 0.0) -> str:
         """
@@ -91,49 +210,17 @@ class MangaOCRRecognizer:
         Returns:
             Recognized Japanese text string.
         """
-        if crop is None:
+        pil_img = self._prepare_pil_crop(crop, angle=angle)
+        if pil_img is None:
             return ""
-
-        # Convert numpy array to PIL Image
-        if isinstance(crop, np.ndarray):
-            if crop.size == 0:
-                return ""
-            if crop.ndim == 2:
-                pil_img = Image.fromarray(crop).convert("RGB")
-            elif crop.ndim == 3:
-                # Assume BGR if from OpenCV (3 channels)
-                if crop.shape[2] == 3:
-                    rgb = np.ascontiguousarray(crop[:, :, ::-1])
-                    pil_img = Image.fromarray(rgb)
-                elif crop.shape[2] == 4:
-                    rgba = np.ascontiguousarray(crop[:, :, [2, 1, 0, 3]])
-                    pil_img = Image.fromarray(rgba).convert("RGB")
-                else:
-                    pil_img = Image.fromarray(crop).convert("RGB")
-            else:
-                return ""
-        elif isinstance(crop, Image.Image):
-            pil_img = crop.convert("RGB")
-        else:
-            return ""
-
-        if pil_img.width < 4 or pil_img.height < 4:
-            return ""
-
-        # Rotate upright if slanted (OpenCV positive CW-downward angle needs CCW +angle to level)
-        if abs(angle) >= 15.0:
-            pil_img = pil_img.rotate(angle, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=(255, 255, 255))
 
         self._ensure_loaded()
         try:
-            grad_ctx = torch.no_grad() if torch is not None else nullcontext()
             line_crops = self._split_dense_horizontal_lines(pil_img)
-            with grad_ctx:
-                if line_crops:
-                    parts = [self._clean_text(self._mocr(lc)) for lc in line_crops]
-                    return "\n".join(p for p in parts if p)
-                text = self._mocr(pil_img)
-            return self._clean_text(text)
+            if line_crops:
+                parts = self._run_model_batch(line_crops)
+                return "\n".join(p for p in parts if p)
+            return self._run_model_batch([pil_img])[0]
         except Exception as e:
             logger.warning(f"Manga-OCR crop inference error: {e}")
             return ""
@@ -145,7 +232,6 @@ class MangaOCRRecognizer:
         """
         Splits dense multi-line horizontal Japanese blocks (e.g. 4+ line afterwords or colophons)
         into individual padded line crops via horizontal ink projection before Manga-OCR inference.
-        Manga-OCR is trained on short 1-3 line bubbles and degrades badly on 5-10 line paragraphs.
         Returns None for normal bubbles (vertical, <=3 lines, or non-uniform textured backgrounds).
         """
         w, h = pil_img.size
@@ -211,12 +297,50 @@ class MangaOCRRecognizer:
 
     def recognize_crops(self, crops_with_angles: List[Tuple[Union[np.ndarray, Image.Image], float]]) -> List[str]:
         """
-        Batch-recognizes multiple crops.
+        Batch-recognizes all crops of a manga page in a single CPT-flex forward pass.
         """
-        results = []
-        for crop, angle in crops_with_angles:
-            results.append(self.recognize_crop(crop, angle=angle))
-        return results
+        if not crops_with_angles:
+            return []
+
+        results = [""] * len(crops_with_angles)
+        batch_imgs: List[Image.Image] = []
+        slot_ranges: List[Tuple[int, int, int]] = []
+
+        for idx, (crop, angle) in enumerate(crops_with_angles):
+            pil_img = self._prepare_pil_crop(crop, angle=angle)
+            if pil_img is None:
+                continue
+            line_crops = self._split_dense_horizontal_lines(pil_img)
+            start = len(batch_imgs)
+            if line_crops:
+                batch_imgs.extend(line_crops)
+            else:
+                batch_imgs.append(pil_img)
+            slot_ranges.append((idx, start, len(batch_imgs)))
+
+        if not batch_imgs:
+            return results
+
+        self._ensure_loaded()
+        try:
+            batch_texts = self._run_model_batch(batch_imgs)
+            for idx, start, end in slot_ranges:
+                if end - start == 1:
+                    results[idx] = batch_texts[start]
+                else:
+                    results[idx] = "\n".join(p for p in batch_texts[start:end] if p)
+            return results
+        except Exception as e:
+            logger.warning(f"Manga-OCR batch inference error, retrying per crop: {e}")
+            for idx, start, end in slot_ranges:
+                try:
+                    parts = [self._run_model_batch([img])[0] for img in batch_imgs[start:end]]
+                    results[idx] = parts[0] if len(parts) == 1 else "\n".join(p for p in parts if p)
+                except Exception as item_err:
+                    logger.warning(f"Manga-OCR single crop retry error: {item_err}")
+            return results
+        finally:
+            batch_imgs.clear()
 
     @staticmethod
     def _clean_text(text: str) -> str:

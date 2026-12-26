@@ -135,10 +135,12 @@ class PromptTemplates:
             )
         else:
             rule_3 = (
-                "3. Japanese Manga Localization, Honorifics & OCR Furigana Handling:\n"
-                "   - Preserve character personality: tsundere, polite (keigo), delinquent (ore/tameguchi), archaic/samurai, gyaru, or child speech.\n"
-                "   - Recover omitted Japanese subjects/objects (zero-pronouns) accurately from verb register, sentence-final particles (〜わ/〜ぜ/〜ぞ/〜の/〜かしら), and preceding context.\n"
-                "   - Clean OCR ruby/furigana artifacts automatically (do NOT double-translate stray hiragana/katakana reading glosses attached beside kanji); keep dialogue concise and punchy to fit vertical Japanese speech bubbles.\n"
+                "3. Japanese Manga Localization, Slang, OCR Typo Correction & Furigana Handling:\n"
+                "   - Preserve character personality & dialects: tsundere, Kansai-ben (〜やろ/〜ねん/〜へん), polite (keigo), delinquent, gyaru, or child speech.\n"
+                "   - Translate manga/doujin idioms and slang contextually (e.g. ハメ撮り -> 性爱自拍/做爱录像, オナニー用のおかず -> 自慰素材, 抜ける -> 带感/好用) rather than robotic literal dictionary glosses.\n"
+                "   - Reconstruct cross-bubble split sentences FIRST across consecutive bubbles, then translate each bubble slice naturally so grammar and meaning connect seamlessly.\n"
+                "   - Recover omitted Japanese subjects/objects (zero-pronouns) accurately and keep character names & third-person self-references consistent across pages.\n"
+                "   - Self-correct vertical OCR lookalike typos (e.g. いっはい->いっぱい, お城未満->18歳未満, ェルㇷ->エルフ, り↔い, シ↔ツ) from context, and clean ruby/furigana artifacts without double-translating.\n"
                 "   - Handle Japanese honorifics contextually:\n"
                 "     * When translating to Chinese: '-san' -> 先生/小姐/同学/自然称呼; '-chan' -> 小X/酱; '-kun' -> 君/同学; '-senpai' -> 前辈/学长; '-sensei' -> 老师; '-sama' -> 大人/阁下.\n"
                 "     * When translating to English: Retain common manga honorifics (e.g. Senpai, Sensei, -san) where culturally fitting.\n"
@@ -211,7 +213,19 @@ class PromptTemplates:
         lines: List[str] = []
         for idx, b in enumerate(blocks):
             k = _key_for(idx, b)
-            txt = collapse_ocr_repetitions(b.original_text or "").replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\n    ")
+            raw_txt = collapse_ocr_repetitions(b.original_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+            # Join intra-bubble vertical column wraps in Japanese/CJK bubbles so local LLMs never
+            # drop the second line of a single split utterance (preserve '\n' for speaker turns/Western lines).
+            if "\n" in raw_txt:
+                segs = [s.strip() for s in raw_txt.split("\n") if s.strip()]
+                has_kana_cjk = any(('\u3040' <= c <= '\u30ff') or ('\u4e00' <= c <= '\u9fff') for c in raw_txt)
+                has_speaker = any(s.startswith(("(", "（", "[", "【")) for s in segs)
+                if has_kana_cjk and not has_speaker and len(segs) <= 4:
+                    txt = "".join(segs)
+                else:
+                    txt = "\n    ".join(segs)
+            else:
+                txt = raw_txt
             lines.append(f"[{k}] {txt}")
         body_text = "\n".join(lines)
 

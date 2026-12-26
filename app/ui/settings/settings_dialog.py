@@ -441,7 +441,7 @@ class SettingsDialog(QDialog):
 
         rec_layout.addWidget(QLabel("日文识别器 (Japanese Recognizer):"))
         self.ja_rec_combo = _build_data_combo([
-            ("Manga-OCR (日漫竖排/注音/艺术字强烈推荐)", "manga_ocr"),
+            ("Manga-OCR CPT-flex (日漫竖排/艺术字强烈推荐)", "manga_ocr"),
             ("PP-OCRv5 Server (PyTorch CUDA)", "ppocr_v5_server"),
             ("EasyOCR (旧版兼容)", "easyocr"),
         ], getattr(self.config.ocr, "ja_recognizer", "manga_ocr"))

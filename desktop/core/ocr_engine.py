@@ -1245,18 +1245,27 @@ class OCREngine:
 
                     use_dual_engine = self.enable_ensemble_recognition
                     if progress_callback:
-                        msg = "正在使用 Manga-OCR 与高精度辅助引擎协同识别..." if use_dual_engine else "正在使用 Manga-OCR 高精度识别日文..."
+                        msg = "正在使用 Manga-OCR CPT-flex 与高精度辅助引擎协同识别..." if use_dual_engine else "正在使用 Manga-OCR CPT-flex 批量识别日文..."
                         progress_callback(55, msg)
 
+                    crop_entries = []
                     for box in raw_boxes:
                         bx1 = max(0, min(box["xmin"], w_img - 1))
                         by1 = max(0, min(box["ymin"], h_img - 1))
                         bx2 = max(bx1 + 1, min(box["xmax"], w_img))
                         by2 = max(by1 + 1, min(box["ymax"], h_img))
                         crop = image[by1:by2, bx1:bx2]
-                        if crop.size > 0 and abs(float(box.get("angle", 0.0) or 0.0)) >= 8.0:
+                        angle = float(box.get("angle", 0.0) or 0.0)
+                        if crop.size > 0 and abs(angle) >= 8.0:
                             crop = mask_crop_with_lines(crop, box, bx1, by1)
-                        txt_pri = self._manga_ocr.recognize_crop(crop, angle=box.get("angle", 0.0))
+                        crop_entries.append((box, crop, angle, bx1, by1, bx2, by2))
+
+                    if getattr(self._manga_ocr, "supports_batch_crops", False) is True:
+                        pri_texts = self._manga_ocr.recognize_crops([(c, ang) for _, c, ang, *_ in crop_entries])
+                    else:
+                        pri_texts = [self._manga_ocr.recognize_crop(c, angle=ang) for _, c, ang, *_ in crop_entries]
+
+                    for (box, crop, angle, bx1, by1, bx2, by2), txt_pri in zip(crop_entries, pri_texts):
                         conf_pri = max(float(box.get("conf", 0.8)), 0.95) if txt_pri else 0.0
 
                         # Check if box needs dual-engine collaboration (English titles/stats or hallucination)
@@ -1274,10 +1283,10 @@ class OCREngine:
                                 try:
                                     if not self._has_mock_easyocr() and self.rec_mode != "easyocr":
                                         fresh_sec, fresh_conf = self._recognize_region(
-                                            image, norm_lang="en", box=box, angle=box.get("angle", 0.0)
+                                            image, norm_lang="en", box=box, angle=angle
                                         )
                                     else:
-                                        fresh_sec, fresh_conf = self._read_block_easyocr(crop, angle=box.get("angle", 0.0), is_english=True)
+                                        fresh_sec, fresh_conf = self._read_block_easyocr(crop, angle=angle, is_english=True)
                                     if fresh_sec and len(fresh_sec) >= len(txt_sec):
                                         txt_sec, conf_sec = fresh_sec, fresh_conf
                                 except Exception:
@@ -1434,34 +1443,36 @@ class OCREngine:
                 except Exception as e_easy:
                     print(f"[-] EasyOCR 回退识别亦发生异常: {e_easy}")
 
-        # Decoupled recognition / Recognition ensemble: Manga-OCR for Paddle Japanese text crops
+        # Decoupled recognition / Recognition ensemble: Manga-OCR CPT-flex for Paddle Japanese text crops
         if norm_lang in ("ja", "auto") and not page_is_english and (self.engine_type == "paddle_manga" or (self.engine_type == "paddle" and self.enable_ensemble_recognition)):
-            try:
-                if self._manga_ocr is None:
-                    from app.core.ocr.manga_ocr_wrapper import get_manga_ocr
-                    self._manga_ocr = get_manga_ocr(force_cpu=not self.use_gpu)
-                if progress_callback:
-                    progress_callback(55, "正在使用 Manga-OCR 高精度识别日文...")
-                for box in raw_boxes:
-                    bx1 = max(0, min(box["xmin"], w_img - 1))
-                    by1 = max(0, min(box["ymin"], h_img - 1))
-                    bx2 = max(bx1 + 1, min(box["xmax"], w_img))
-                    by2 = max(by1 + 1, min(box["ymax"], h_img))
-                    crop = image[by1:by2, bx1:bx2]
-                    txt = self._manga_ocr.recognize_crop(crop, angle=box.get("angle", 0.0))
-                    if self.enable_ensemble_recognition:
-                        paddle_txt = box.get("text", "")
-                        paddle_conf = float(box.get("conf", 0.8))
-                        final_t, final_c = ensemble_recognize_text(txt, 0.95, paddle_txt, paddle_conf, target_lang=self.lang)
-                        if final_t:
-                            box["text"] = final_t
-                            box["conf"] = final_c
-                    else:
-                        if txt:
-                            box["text"] = txt
-                            box["conf"] = max(float(box.get("conf", 0.8)), 0.95)
-            except Exception as e:
-                print(f"[-] Manga-OCR decoupled/ensemble recognition failed, keeping default text: {e}")
+            if self._manga_ocr is None:
+                from app.core.ocr.manga_ocr_wrapper import get_manga_ocr
+                self._manga_ocr = get_manga_ocr(force_cpu=not self.use_gpu)
+            if progress_callback:
+                progress_callback(55, "正在使用 Manga-OCR CPT-flex 批量识别日文...")
+            crop_pairs = []
+            for box in raw_boxes:
+                bx1 = max(0, min(box["xmin"], w_img - 1))
+                by1 = max(0, min(box["ymin"], h_img - 1))
+                bx2 = max(bx1 + 1, min(box["xmax"], w_img))
+                by2 = max(by1 + 1, min(box["ymax"], h_img))
+                crop_pairs.append((image[by1:by2, bx1:bx2], float(box.get("angle", 0.0) or 0.0)))
+            if getattr(self._manga_ocr, "supports_batch_crops", False) is True:
+                texts = self._manga_ocr.recognize_crops(crop_pairs)
+            else:
+                texts = [self._manga_ocr.recognize_crop(c, angle=ang) for c, ang in crop_pairs]
+            for box, txt in zip(raw_boxes, texts):
+                if self.enable_ensemble_recognition:
+                    paddle_txt = box.get("text", "")
+                    paddle_conf = float(box.get("conf", 0.8))
+                    final_t, final_c = ensemble_recognize_text(txt, 0.95, paddle_txt, paddle_conf, target_lang=self.lang)
+                    if final_t:
+                        box["text"] = final_t
+                        box["conf"] = final_c
+                else:
+                    if txt:
+                        box["text"] = txt
+                        box["conf"] = max(float(box.get("conf", 0.8)), 0.95)
 
         # Filter spurious OCR boxes falling inside QR codes
         qr_regions = None
